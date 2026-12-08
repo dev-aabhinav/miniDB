@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M1 (storage engine ported and documented). Sections marked *planned* describe
+> **Version:** M2 (write-ahead log and crash recovery). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -22,13 +22,13 @@ flowchart TD
     API["API server (cpp-httplib) - planned M7"] --> SQL
     SQL["SQL: lexer, parser, binder, planner, executors - planned M6"] --> CAT
     CAT["Catalog + table heap (slotted pages) - planned M5"] --> TXN
-    TXN["Transactions: lock manager, strict 2PL - planned M4"] --> IDX
+    TXN["Transactions: begin/commit/abort BUILT (M2), locks planned M4"] --> IDX
     IDX["Indexes: B+ tree, extendible hash - BUILT"] --> BPM
     CAT --> BPM
     TXN --> WAL
     BPM["Buffer pool manager + LRU / LRU-2 replacer - BUILT"] --> DM
     BPM -->|"WAL rule: flush log before page"| WAL
-    WAL["Write-ahead log + recovery - planned M2"] --> LOGF[("log file")]
+    WAL["Write-ahead log + ARIES recovery - BUILT"] --> LOGF[("log file + master record")]
     DM["DiskManager (pread / pwrite / fsync) - BUILT"] --> DBF[("data file")]
 ```
 
@@ -49,6 +49,14 @@ enforceable in one place.
 | B+ tree | `b_plus_tree_page.h`, `b_plus_tree.*` | Unique `int64 -> int64` index. Search, insert with splits, delete with borrow/merge, range iterator over the leaf chain. |
 | Extendible hash | `hash_table_page.h`, `extendible_hash_table.*` | Point lookups; directory doubles and buckets split as the table grows. |
 | LRU cache (standalone) | `lru_cache.h` | Learning exercise kept from project3: a generic key/value LRU cache. Not used by the engine. |
+| Page header | `page_header.h` | First 8 bytes of every page: `page_lsn`, the LSN of the last logged change the page contains. |
+| Log records | `log_record.*`, `crc32.h` | Record types, binary format with a CRC-32 per record, serialization with bounds-checked decoding. |
+| LogManager | `log_manager.*` | Append-only log file; LSN = byte offset. Buffered appends, `FlushUntil(lsn)` = write + fsync. Reads records back for rollback and recovery. |
+| PageGuard logging | `page_guard.*` | `BeginWrite(txn)` snapshots a page; on release the changed byte range becomes one `PAGE_WRITE` record and the page LSN is stamped. |
+| WAL rule | `buffer_pool_manager.cpp` (`WriteBack`) | Before any dirty page is written: `FlushUntil(page_lsn)`. |
+| Transactions | `transaction.h`, `transaction_manager.*` | Begin (BEGIN record), Commit (COMMIT record + fsync = the commit point), Abort (undo newest-first, then ABORT). No locks yet (M4). |
+| Recovery | `recovery_manager.*` | Analysis (valid log end, losers), redo (repeat history with page LSNs), undo (all losers newest-first, CLRs). `UndoRecord` is shared with runtime rollback. |
+| Database | `database.*` | Opens `<prefix>.db/.wal/.master`, runs recovery, takes sharp checkpoints (also after recovery and on close). |
 
 ## 4. Data flow: life of an index operation
 
@@ -182,13 +190,67 @@ sequenceDiagram
     end
 ```
 
+### 4.5 Life of a logged write and a commit
+
+```mermaid
+sequenceDiagram
+    participant T as BPlusTree::Insert(k, v, txn)
+    participant G as PageGuard
+    participant L as LogManager
+    participant B as BufferPoolManager
+    participant TM as TransactionManager
+    T->>G: BeginWrite(txn) (snapshot the 4 KB page)
+    T->>T: modify the leaf in place
+    G->>G: on release: diff page vs snapshot
+    G->>L: Append PAGE_WRITE(page, offset, before, after), prev_lsn = txn.prev_lsn
+    L-->>G: LSN, the record sits in the 1 MiB log buffer
+    G->>G: page_lsn = LSN
+    G->>B: UnpinPage(dirty)
+    T->>L: Append OP_END(insert, tree, k, v, undo_next)
+    TM->>L: Commit: Append COMMIT, then FlushUntil(commit LSN) = write + fsync
+    Note over TM,L: the transaction is durable only when this fsync returns
+    B->>L: later, evicting the dirty leaf: FlushUntil(page_lsn) first (WAL rule)
+    B->>B: then write the page to the data file
+```
+
+### 4.6 Crash and recovery
+
+```mermaid
+sequenceDiagram
+    participant D as Database (open)
+    participant M as master record
+    participant L as log
+    participant R as RecoveryManager
+    participant B as Buffer pool
+    D->>M: read last checkpoint LSN (missing or bad CRC -> start of log)
+    D->>R: Recover(checkpoint LSN)
+    R->>L: ANALYSIS: scan forward, stop at the first record with a bad size or CRC
+    R->>L: cut off the torn tail, if any
+    R->>R: losers = transactions with no COMMIT or ABORT
+    R->>L: REDO: scan again, for each PAGE_WRITE / CLR_PAGE
+    R->>B: if page_lsn < record LSN, apply the after-image, set page_lsn
+    R->>R: UNDO: max-heap of each loser's next LSN, always undo the newest record
+    alt PAGE_WRITE (operation never finished)
+        R->>B: write the before-image, log CLR_PAGE(undo_next = prev_lsn)
+    else OP_END (finished operation)
+        R->>B: run the inverse operation (its page writes are logged), log CLR(undo_next)
+    else CLR or CLR_PAGE
+        R->>R: jump to undo_next (never undo a compensation)
+    end
+    R->>L: ABORT for each loser, force the log
+    D->>D: take a checkpoint, then accept new work
+```
+
 ## 5. Threading model
 
-**Today:** single-threaded. The buffer pool, replacers and indexes have no locks.
+**Today:** single-threaded. The buffer pool, replacers, indexes, log manager and transaction manager
+have no locks. Several transactions may be open at once, but they are not isolated (M4).
 
 **Planned (M3):** one mutex protecting the buffer pool's page table and replacer; a
 reader-writer latch (`std::shared_mutex`) per page for its contents; B+ tree latch crabbing
-(take the child's latch, release the parent's once the child is "safe"). **Latches** protect
+(take the child's latch, release the parent's once the child is "safe"). Constraint from M2: a writer
+keeps the write latch on every page it modified until its operation finishes, so that physical undo of
+an unfinished operation can never overwrite another operation's change (ADR 0017). **Latches** protect
 in-memory structures for microseconds; **locks** (M4) protect rows for a whole transaction.
 
 ## 6. On-disk formats
@@ -201,31 +263,63 @@ offset 0         4096        8192        ...   p*4096
 ```
 No file header yet; each index keeps its own header/meta page. A page's id is its index in the file.
 
-### 6.2 B+ tree pages (all 4096 bytes)
+### 6.2 Page header (every page)
 
 ```
-NodeHeader (16 bytes): type:int32 | size:int32 | next_leaf:int32 | reserved:int32
+offset 0: page_lsn (uint64)    LSN of the last log record whose change this page contains
+```
 
-Leaf     (255 entries):  header | keys[255]: int64 | values[255]: int64       = 16 + 4080 = 4096
-Internal (340 children): header | keys[340]: int64 | children[340]: page_id   = 16 + 4080 = 4096
-TreeHeaderPage: root_page_id | leaf_max_size | internal_max_size
+### 6.3 B+ tree pages (all 4096 bytes)
+
+```
+PageHeader (8) | NodeHeader (16): type:int32 | size:int32 | next_leaf:int32 | reserved:int32
+
+Leaf     (254 entries):  8 + 16 | keys[254]: int64 | values[254]: int64       = 24 + 4064 = 4088
+Internal (339 children): 8 + 16 | keys[339]: int64 | children[339]: page_id   = 24 + 4068 = 4092
+TreeHeaderPage: page_lsn | root_page_id | leaf_max_size | internal_max_size
 ```
 Keys and values are separate arrays so binary search only touches the keys (fewer cache lines).
 Node structs are read directly from the page buffer; `static_assert`s check they fit in 4 KB and
 are standard-layout and trivially copyable.
 
-### 6.3 Extendible hash pages
+### 6.4 Extendible hash pages
 
 ```
-HashMetaPage:      global_depth | bucket_max_size | num_dir_pages | reserved | dir_pages[1020]
-HashDirectoryPage: buckets[1024] (bucket page ids)
-HashBucketPage:    local_depth | size | keys[255] | values[255]   (unsorted, linear scan)
+HashMetaPage:      page_lsn | global_depth | bucket_max_size | num_dir_pages | reserved | dir_pages[1018]
+HashDirectoryPage: page_lsn | buckets[512] (bucket page ids; a power of two, so doubling can copy pages)
+HashBucketPage:    page_lsn | local_depth | size | keys[255] | values[255]   (unsorted, linear scan)
 ```
-Maximum global depth is 19 (2^19 directory entries = 512 directory pages).
+Maximum global depth is 18 (2^18 directory entries = 512 directory pages). The hash table does not
+log its changes (it is not used by the SQL layer); with a log manager attached its unlogged writes are
+refused (`MarkDirty` throws).
 
-### 6.4 Planned formats
-- **Log record (M2):** `size | lsn | prev_lsn | txn_id | type | page_id | payload`, plus `page_lsn`
-  stored in every page header.
+### 6.5 Log file (`<prefix>.wal`)
+
+```
+offset 0: file header (16 bytes): "MDBWAL01" | version | reserved
+offset 16: first record; LSN = byte offset of a record
+
+record header (40 bytes):
+  size:u32 | crc32:u32 | lsn:u64 | prev_lsn:u64 | txn_id:u64 | type:u16 | reserved:6 bytes
+payload by type:
+  BEGIN, COMMIT, ABORT  -
+  PAGE_WRITE            page_id:i32 | offset:u16 | len:u16 | before[len] | after[len]
+  CLR_PAGE              page_id:i32 | offset:u16 | len:u16 | undo_next:u64 | after[len]
+  OP_END                op:u8 | pad:3 | tree_header_page:i32 | key:i64 | value:i64 | undo_next:u64
+  CLR                   undo_next:u64
+  CHECKPOINT            next_txn_id:u64 | count:u32 | (txn_id:u64, last_lsn:u64) x count
+```
+The CRC covers the whole record with the crc field set to 0. A record that is short, has an impossible
+size, a bad CRC, or leftover bytes ends the valid log.
+
+### 6.6 Master record (`<prefix>.master`, 24 bytes)
+
+```
+"MDBMSTR1" | checkpoint LSN:u64 | crc32 of the first 16 bytes:u32 | pad:u32
+```
+Replaced atomically (temp file, fsync, rename, fsync directory).
+
+### 6.7 Planned formats
 - **Slotted page (M5):** header, slot array growing forward, row bytes growing backward from the
   end of the page, free space in the middle.
 

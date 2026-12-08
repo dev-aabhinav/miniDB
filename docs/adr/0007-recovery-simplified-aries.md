@@ -1,6 +1,6 @@
 # 0007: Crash recovery with a write-ahead log and simplified ARIES
 
-- **Status:** Accepted
+- **Status:** Accepted; implemented in M2 (details in ADRs 0017, 0018, 0019, 0020)
 - **Date:** 2026-12-08
 - **Milestone:** M0 (implemented in M2)
 

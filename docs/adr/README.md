@@ -8,7 +8,7 @@
 | [0004](0004-http-server-cpp-httplib.md) | HTTP server: cpp-httplib, in-process | Accepted |
 | [0005](0005-live-updates-sse.md) | Live updates: Server-Sent Events | Accepted |
 | [0006](0006-sql-parser-recursive-descent.md) | Hand-written recursive-descent SQL parser | Accepted |
-| [0007](0007-recovery-simplified-aries.md) | WAL + simplified ARIES recovery | Accepted |
+| [0007](0007-recovery-simplified-aries.md) | WAL + simplified ARIES recovery | Accepted (built in M2) |
 | [0008](0008-concurrency-control-strict-2pl.md) | Strict 2PL + deadlock detection | Accepted (detection confirmed in M4) |
 | [0009](0009-frontend-react-typescript-vite.md) | Frontend: React + TypeScript + Vite | Accepted |
 | [0010](0010-tree-drawing-d3.md) | Tree drawing: d3-hierarchy + React SVG | Accepted |
@@ -18,5 +18,9 @@
 | [0014](0014-ci-github-actions.md) | CI/CD: GitHub Actions | Accepted |
 | [0015](0015-process-supervision.md) | In-container supervisor for the crash demo | Accepted |
 | [0016](0016-port-existing-engine-and-repo-layout.md) | Port engine as-is; monorepo layout | Accepted |
+| [0017](0017-wal-record-design.md) | Log records: byte-range redo, logical undo of finished operations | Accepted |
+| [0018](0018-page-lsn-in-every-page.md) | 8-byte page LSN at the start of every page | Accepted |
+| [0019](0019-sharp-checkpoints-and-master-record.md) | Sharp checkpoints + atomic master record | Accepted |
+| [0020](0020-crash-testing-with-fork-and-sigkill.md) | Crash testing with fork + SIGKILL + simulated power loss | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.

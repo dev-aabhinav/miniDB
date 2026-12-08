@@ -3,9 +3,10 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M1 of 11.** The storage engine (pages, disk manager, buffer pool with LRU and LRU-2,
-> disk-backed B+ tree, extendible hashing) is built and tested. WAL and recovery, concurrency,
-> transactions, tables, SQL, the API, the dashboard and deployment are in progress.
+> **Status: M2 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> extendible hashing) now has a write-ahead log, transactions with commit/abort, checkpoints and
+> ARIES-style crash recovery, verified by 2,000 random `kill -9` crashes. Concurrency, locking, tables,
+> SQL, the API, the dashboard and deployment are in progress.
 > Live demo: not deployed yet.
 
 ## Features
@@ -16,7 +17,8 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | Buffer pool with pin counts, dirty pages, LRU and LRU-2 replacement | done |
 | Disk-backed B+ tree (search, insert/split, delete/merge, range scans) | done |
 | Extendible hash index | done |
-| Write-ahead log, checkpoints, ARIES-style crash recovery | planned (M2) |
+| Write-ahead log, checkpoints, ARIES-style crash recovery (analysis, redo, undo, CLRs) | done |
+| Transactions: begin / commit (fsync) / abort (rollback) | done (no isolation until M4) |
 | Thread-safe buffer pool, page latches, B+ tree latch crabbing | planned (M3) |
 | Transactions with strict 2PL and deadlock detection | planned (M4) |
 | Slotted-page tables, catalog, secondary indexes | planned (M5) |
@@ -43,6 +45,12 @@ cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON -DM
 cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_TSAN=ON -DMINIDB_BUILD_BENCH=OFF && cmake --build build-tsan && ctest --test-dir build-tsan
 ```
 
+Long crash test (forks and kills a child 200 times, verifies every recovery):
+
+```bash
+./build/crash_test 200          # add "1" as a second argument to also simulate power loss
+```
+
 Docker: not available yet (M10).
 
 ## Architecture
@@ -58,9 +66,23 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Design decisions: [docs/a
 
 ## Benchmarks
 
-Benchmarks for the full database (SQL, concurrency, WAL) are not measured yet.
-Results carried over from the original index engine, with date, command and machine specs, are in
-[`bench/results/`](bench/results/). All were run on a shared 4-vCPU cloud VM, not a dedicated machine.
+All numbers below were measured on a **shared 4-vCPU cloud VM**, not a dedicated machine; raw output,
+commands and machine specs are in [`bench/results/`](bench/results/).
+
+**Crash recovery** ([`recovery_2026-12-08.md`](bench/results/recovery_2026-12-08.md),
+[`crash_test_2026-12-08.md`](bench/results/crash_test_2026-12-08.md))
+
+| Measurement | Result |
+|---|---|
+| Random `kill -9` crashes, every recovery checked for exact committed data + valid B+ tree | 1,000 / 1,000 passed |
+| Same, plus a simulated power loss (random cut of the unsynced log tail) | 1,000 / 1,000 passed |
+| Recovery time in those runs (median / p99) | 1.15 ms / 3.20 ms (kill only) |
+| Recovery time, 8.0 MB of log after the checkpoint, nothing flushed, 1,000-op loser | 67.8 ms |
+| Recovery time, 71.0 MB of log after the checkpoint, same setup | 388.0 ms |
+| Log volume per random B+ tree insert (byte-range page logging) | 7,170 bytes |
+
+Throughput, latency, concurrency and SQL benchmarks: not measured yet. Index-only results from the
+original engine (before the page-LSN layout change) are kept in `bench/results/` with their dates.
 
 ## Repository map
 

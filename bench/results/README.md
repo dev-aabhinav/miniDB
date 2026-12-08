@@ -7,4 +7,9 @@ The files dated **2026-11-18 to 2026-11-22** were produced by the original index
 unchanged (only the namespace was renamed), so they remain valid for the index layer.
 They were run on a shared 4-vCPU KVM cloud VM, not a dedicated machine.
 
-New results from M2 onward are added here with the same format.
+**Layout change in M2:** every page now starts with an 8-byte page LSN, so node capacities changed
+(leaf 255 -> 254 keys, internal 340 -> 339 children, hash directory 1024 -> 512 entries per page).
+The project3 files above were measured with the OLD capacities and have not been re-run yet.
+
+M2 results: `recovery_2026-12-08.md` (recovery time vs log size, log volume per insert) and
+`crash_test_2026-12-08.md` (2 x 1,000 random kills).
