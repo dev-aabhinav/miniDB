@@ -16,7 +16,8 @@ namespace minidb {
 //   index_  : key -> iterator pointing at that key's node in items_.
 //
 // This is the interview version. The buffer pool does NOT use it,
-// because every list node is a separate heap allocation (see M3).
+// because every list node is a separate heap allocation (see LRUReplacer,
+// which keeps its list in two pre-allocated arrays instead).
 template <typename K, typename V>
 class LRUCache {
 public:

@@ -68,7 +68,7 @@ public:
     // Walks every bucket. For tests and reports only.
     HashTableStats Stats() const;
 
-    // Counters for the growth experiment (M12).
+    // Counters for the growth experiment (bench/hash_growth.cpp).
     std::int64_t NumSplits() const { return num_splits_; }
     std::int64_t NumDoublings() const { return num_doublings_; }
 

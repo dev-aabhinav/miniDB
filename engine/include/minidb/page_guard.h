@@ -65,6 +65,12 @@ public:
     const char* Data() const { return page_->GetData(); }
 
     // View the page bytes as a node struct, e.g. guard.As<LeafNode>().
+    // Safe in practice because: (1) node structs are standard-layout and
+    // trivially copyable (static_asserts in the *_page.h files), (2) each frame
+    // starts at a multiple of 4096 inside a heap slab that operator new aligns
+    // to at least 16 bytes, so 8-byte fields are aligned. (Strictly, the C++
+    // standard would want std::memcpy or std::launder here; every major
+    // compiler supports this pattern and real engines use it.)
     template <typename T>
     T* As() {
         return reinterpret_cast<T*>(page_->GetData());

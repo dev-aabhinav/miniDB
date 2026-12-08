@@ -24,6 +24,11 @@ namespace minidb {
 // Eviction candidates are kept in two ordered sets, so every operation is
 // O(log n): exact LRU-K needs ordering because an access moves a frame to
 // an arbitrary position, not to one end. (2Q is the classic O(1) approximation.)
+//
+// Simplification vs. the paper: history is kept per FRAME and wiped when the
+// frame is evicted, so a page that comes back starts again at 1 access. The
+// paper also remembers evicted pages for a while ("retained information
+// period"), which helps a page that is popular but was unlucky once.
 class LRUKReplacer : public Replacer {
 public:
     LRUKReplacer(std::size_t num_frames, std::size_t k = 2);

@@ -70,8 +70,8 @@ TEST(BPlusTreeNodeTest, InternalChildIndexBoundaries) {
 
 
 // ---------------------------------------------------------------
-// Tree-level tests: trees are built by hand, bottom-up, until Insert
-// exists (M6). Like building a segment tree from its leaves.
+// Tree-level tests: trees are built by hand, bottom-up, so search is
+// tested independently of Insert. Like building a segment tree from its leaves.
 // ---------------------------------------------------------------
 
 class BPlusTreeSearchTest : public ::testing::Test {

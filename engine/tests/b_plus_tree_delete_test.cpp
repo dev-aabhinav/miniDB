@@ -137,7 +137,7 @@ TEST_F(BPlusTreeDeleteTest, WhiteboardLeafMergeAndRootCollapse) {
 }
 
 
-// Starts from the tree drawn in the M6 checkpoint (inserts 10..80):
+// Starts from the tree that inserting 10..80 produces (leaf_max = internal_max = 3):
 //                  (50)
 //          (30)             (70)
 //    [10 20]  [30 40]  [50 60]  [70 80]

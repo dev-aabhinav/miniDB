@@ -169,7 +169,7 @@ ConfigResult RunOnce(ReplacementPolicy policy, std::size_t frames, page_id_t hea
 int main(int argc, char** argv) {
     const int reps = (argc > 1) ? std::atoi(argv[1]) : 3;
 
-    // Build the 1M-key tree once (random insertion order, as in M9).
+    // Build the 1M-key tree once (random insertion order, as in bench_range_scan).
     std::remove(kPath);
     page_id_t header;
     TreeStats shape;
