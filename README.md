@@ -3,7 +3,7 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M0 of 11.** The storage engine (pages, disk manager, buffer pool with LRU and LRU-2,
+> **Status: M1 of 11.** The storage engine (pages, disk manager, buffer pool with LRU and LRU-2,
 > disk-backed B+ tree, extendible hashing) is built and tested. WAL and recovery, concurrency,
 > transactions, tables, SQL, the API, the dashboard and deployment are in progress.
 > Live demo: not deployed yet.

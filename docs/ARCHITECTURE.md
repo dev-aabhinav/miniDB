@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M0 (repository set up, storage engine ported). Sections marked *planned* describe
+> **Version:** M1 (storage engine ported and documented). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -50,35 +50,137 @@ enforceable in one place.
 | Extendible hash | `hash_table_page.h`, `extendible_hash_table.*` | Point lookups; directory doubles and buckets split as the table grows. |
 | LRU cache (standalone) | `lru_cache.h` | Learning exercise kept from project3: a generic key/value LRU cache. Not used by the engine. |
 
-## 4. Data flow: a B+ tree lookup today
+## 4. Data flow: life of an index operation
+
+All three operations start the same way: read the root id from the tree's header page, then walk
+down. A `PageGuard` pins each page and unpins it automatically when it goes out of scope.
+
+### 4.1 Inside every page access (`FetchPage`)
 
 ```mermaid
 sequenceDiagram
-    participant T as BPlusTree::Find
-    participant G as PageGuard
+    participant C as Caller (tree / hash)
     participant B as BufferPoolManager
-    participant R as Replacer
+    participant R as Replacer (LRU or LRU-2)
     participant D as DiskManager
-    T->>G: FetchPageGuard(header page)
-    G->>B: FetchPage(id)
-    alt page in page table (hit)
-        B->>R: Pin(frame)
+    C->>B: FetchPage(page_id)
+    alt page_table has page_id (hit)
+        B->>B: hits++, pin_count++
+        B->>R: RecordAccess(frame), Pin(frame)
     else miss
-        B->>B: take frame from free list, else
-        B->>R: Victim()
-        R-->>B: frame f (unpinned)
-        B->>D: WritePage(old page) if dirty
-        B->>D: ReadPage(id) into frame f
+        B->>B: misses++
+        alt free_list not empty
+            B->>B: take a never-used frame
+        else
+            B->>R: Victim()
+            R-->>B: frame f (unpinned), or none -> BufferPoolFullError
+            opt victim is dirty
+                B->>D: WritePage(old page id, frame f)
+            end
+            B->>B: erase old page id from page_table
+        end
+        B->>D: ReadPage(page_id) into frame f
+        B->>B: pin_count = 1, dirty = false, page_table[page_id] = f
+        B->>R: RecordAccess(f)
     end
-    B-->>G: Page*
-    T->>T: binary search keys, pick child page id
-    Note over T,G: guard for the next level replaces the old one (old page unpinned)
-    T->>G: repeat until a leaf, then read value
-    G->>B: UnpinPage(id, dirty=false) on scope exit
-    B->>R: Unpin(frame)
+    B-->>C: Page*
+    Note over C,B: later: UnpinPage(page_id, dirty), at pin 0 -> Replacer.Unpin(frame)
 ```
 
-The detailed "life of a Find / Insert / Remove" diagrams are added in M1.
+### 4.2 Life of a Find
+
+```mermaid
+sequenceDiagram
+    participant T as BPlusTree::Find(key)
+    participant B as BufferPoolManager
+    T->>B: fetch header page, read root_page_id, unpin
+    alt root is invalid
+        T-->>T: return nullopt (empty tree)
+    end
+    T->>B: fetch root
+    loop while node is internal
+        T->>T: ChildIndex(key) = upper_bound(separators) - 1
+        T->>B: fetch child (pinned)
+        T->>B: unpin parent (guard move-assignment)
+    end
+    T->>T: leaf.LowerBound(key), keys[i] == key ?
+    T->>B: unpin leaf (guard destructor)
+    T-->>T: value or nullopt
+```
+Cost: exactly `1 + Height()` page accesses (tested by `FindTouchesHeaderPlusOnePagePerLevel`).
+At most two pages are pinned at any moment.
+
+### 4.3 Life of an Insert
+
+```mermaid
+sequenceDiagram
+    participant T as BPlusTree::Insert(key, value)
+    participant B as BufferPoolManager
+    T->>B: read root id from header
+    alt empty tree
+        T->>B: NewPage -> leaf root with one key, header.root = leaf
+    end
+    loop walk down
+        T->>T: push internal page id onto path
+        T->>B: fetch child
+    end
+    alt key already in leaf
+        T-->>T: return false (unique keys)
+    else leaf has room
+        T->>T: shift tail right, write key, MarkDirty
+    else leaf full: SPLIT
+        T->>B: NewPage (right leaf) FIRST, so a full pool fails before any change
+        T->>T: left keeps ceil((n+1)/2), right gets the rest
+        T->>T: fix leaf chain: left -> right -> old next
+        T->>T: separator = right.keys[0] (COPY UP: stays in the leaf)
+        T->>T: InsertIntoParent(path, left, separator, right)
+        loop while parent is full
+            T->>B: NewPage (sibling internal)
+            T->>T: split, middle key is PUSHED UP (kept in neither half)
+        end
+        opt split reached the root
+            T->>B: NewPage (new root with 2 children), header.root = new root
+            Note over T: the only way the tree gets taller
+        end
+    end
+```
+
+### 4.4 Life of a Remove
+
+```mermaid
+sequenceDiagram
+    participant T as BPlusTree::Remove(key)
+    participant B as BufferPoolManager
+    T->>B: walk down, recording (page id, child index) per level
+    alt key not in leaf
+        T-->>T: return false
+    end
+    T->>T: shift tail left, size--
+    alt leaf is the root
+        opt size == 0
+            T->>B: header.root = invalid, DeletePage(leaf)
+        end
+    else size >= ceil(leaf_max / 2)
+        T-->>T: done
+    else leaf underflow
+        alt left sibling has spare key
+            T->>T: borrow its last key, parent separator = leaf.keys[0]
+        else right sibling has spare key
+            T->>T: borrow its first key, parent separator = right.keys[0]
+        else MERGE
+            T->>T: pour right leaf into left, fix leaf chain
+            T->>T: remove separator + child from parent
+            T->>B: DeletePage(right leaf)
+            loop parent now underfull (walk up the path)
+                T->>T: borrow by rotating through grandparent, or MERGE (separator PULLED DOWN)
+            end
+            opt root left with 1 child
+                T->>B: header.root = that child, DeletePage(old root)
+                Note over T: the only way the tree gets shorter
+            end
+        end
+    end
+```
 
 ## 5. Threading model
 
