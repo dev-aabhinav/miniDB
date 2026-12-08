@@ -1,0 +1,67 @@
+// Randomized crash testing: a child process runs a stream of transactions
+// (inserts, removes, commits, aborts, checkpoints) and is killed with SIGKILL
+// at a random moment, over and over, on the SAME database files. A kill can
+// land anywhere: mid-operation, mid-commit, mid-rollback, mid-checkpoint, or
+// during the recovery the next child runs when it opens the database.
+//
+// After every kill the database is recovered (on a copy) and must contain
+// exactly the committed transactions, with a valid B+ tree. The loop itself
+// is in crash_workload.h, shared with tools/crash_test.cpp for long runs.
+//
+// Power-loss mode additionally throws away a random part of the log that was
+// never fsynced, which is what a power cut can do (often mid-record: a torn tail). That catches a commit that
+// returns before its COMMIT record is durable, or a page written before its
+// log records (a WAL-rule violation).
+
+#include <gtest/gtest.h>
+
+#include <unistd.h>
+
+#include <cstdio>
+#include <string>
+
+#include "crash_workload.h"
+
+namespace minidb {
+namespace {
+
+using namespace crashtest;
+
+std::string Prefix(const char* name) {
+    return std::string("crash_test_") + std::to_string(::getpid()) + "_" + name;
+}
+
+void Report(const char* label, const CrashLoopResult& r) {
+    std::printf("    [%s] %d kills, %llu transactions decided, %llu recoveries with losers, "
+                "%llu killed mid-operation, %llu torn tails\n",
+                label, r.kills, static_cast<unsigned long long>(r.transactions),
+                static_cast<unsigned long long>(r.recoveries_with_losers),
+                static_cast<unsigned long long>(r.recoveries_with_physical_undo),
+                static_cast<unsigned long long>(r.recoveries_with_torn_tail));
+}
+
+TEST(CrashRecoveryTest, RandomKillsPreserveCommittedDataAndTreeInvariants) {
+    CrashLoopOptions opt;
+    opt.iterations = 30;
+    opt.seed = 2026;
+    CrashLoopResult r = RunCrashLoop(Prefix("kill"), opt);
+    EXPECT_EQ(r.error, "");
+    EXPECT_EQ(r.kills, 30);
+    EXPECT_GT(r.transactions, 0u);   // the workload made progress across crashes
+    Report("crash test", r);
+}
+
+TEST(CrashRecoveryTest, RandomKillsWithSimulatedPowerLoss) {
+    CrashLoopOptions opt;
+    opt.iterations = 30;
+    opt.seed = 7;
+    opt.power_loss = true;
+    CrashLoopResult r = RunCrashLoop(Prefix("power"), opt);
+    EXPECT_EQ(r.error, "");
+    EXPECT_EQ(r.kills, 30);
+    EXPECT_GT(r.transactions, 0u);
+    Report("crash test, power loss", r);
+}
+
+}  // namespace
+}  // namespace minidb

@@ -30,6 +30,8 @@ if(MINIDB_BUILD_TESTS)
         tests/b_plus_tree_delete_test.cpp
         tests/extendible_hash_table_test.cpp
         tests/wal_test.cpp
+        tests/recovery_test.cpp
+        tests/crash_recovery_test.cpp
     )
     target_link_libraries(unit_tests PRIVATE minidb_engine GTest::gtest_main)
 
@@ -43,4 +45,8 @@ if(MINIDB_BUILD_BENCH)
     add_executable(tree_shape tools/tree_shape.cpp)
     target_link_libraries(tree_shape PRIVATE minidb_engine)
 
+    # Long-running randomized crash test (shares its workload with the unit test).
+    add_executable(crash_test tools/crash_test.cpp)
+    target_link_libraries(crash_test PRIVATE minidb_engine)
+    target_include_directories(crash_test PRIVATE tests)
 endif()

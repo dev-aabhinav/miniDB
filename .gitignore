@@ -6,6 +6,8 @@ cmake-build-*/
 *.db
 *.log
 *.wal
+*.master
+*.master.tmp
 data/
 
 # Benchmark scratch output
