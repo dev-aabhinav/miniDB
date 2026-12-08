@@ -1,0 +1,22 @@
+# Architecture Decision Records
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-record-architecture-decisions.md) | Record decisions as ADRs | Accepted |
+| [0002](0002-engine-language-cpp17.md) | Engine language: C++17 | Accepted |
+| [0003](0003-build-cmake-googletest-sanitizers.md) | CMake + GoogleTest + ASan/UBSan/TSan | Accepted |
+| [0004](0004-http-server-cpp-httplib.md) | HTTP server: cpp-httplib, in-process | Accepted |
+| [0005](0005-live-updates-sse.md) | Live updates: Server-Sent Events | Accepted |
+| [0006](0006-sql-parser-recursive-descent.md) | Hand-written recursive-descent SQL parser | Accepted |
+| [0007](0007-recovery-simplified-aries.md) | WAL + simplified ARIES recovery | Accepted |
+| [0008](0008-concurrency-control-strict-2pl.md) | Strict 2PL + deadlock detection | Accepted (detection confirmed in M4) |
+| [0009](0009-frontend-react-typescript-vite.md) | Frontend: React + TypeScript + Vite | Accepted |
+| [0010](0010-tree-drawing-d3.md) | Tree drawing: d3-hierarchy + React SVG | Accepted |
+| [0011](0011-charts-recharts.md) | Charts: Recharts | Accepted |
+| [0012](0012-backend-hosting.md) | Backend hosting: Fly.io + volume | **Proposed** (price to confirm) |
+| [0013](0013-frontend-hosting-vercel.md) | Frontend hosting: Vercel | Accepted |
+| [0014](0014-ci-github-actions.md) | CI/CD: GitHub Actions | Accepted |
+| [0015](0015-process-supervision.md) | In-container supervisor for the crash demo | Accepted |
+| [0016](0016-port-existing-engine-and-repo-layout.md) | Port engine as-is; monorepo layout | Accepted |
+
+New ADR: copy [`0000-template.md`](0000-template.md) to the next number.
