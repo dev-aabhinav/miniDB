@@ -6,6 +6,8 @@ add_library(minidb_engine
     src/buffer_pool_manager.cpp
     src/b_plus_tree.cpp
     src/extendible_hash_table.cpp
+    src/log_record.cpp
+    src/log_manager.cpp
 )
 
 # PUBLIC: anything linking minidb_engine can write #include "minidb/..."
@@ -35,4 +37,5 @@ if(MINIDB_BUILD_BENCH)
     # Prints B+ tree height / leaf count / fill factor after N inserts.
     add_executable(tree_shape tools/tree_shape.cpp)
     target_link_libraries(tree_shape PRIVATE minidb_engine)
+
 endif()
