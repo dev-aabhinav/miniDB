@@ -21,10 +21,13 @@ namespace {
 // ---------------------------------------------------------------
 
 TEST(BPlusTreeNodeTest, CapacitiesMatchTheMath) {
-    EXPECT_EQ(kLeafCapacity, 255);       // 16 + 255 * 16 = 4096
-    EXPECT_EQ(kInternalCapacity, 340);   // 16 + 340 * 12 = 4096
+    EXPECT_EQ(kLeafCapacity, 254);       // 8 + 16 + 254 * 16 = 4088 (255 would be 4104)
+    EXPECT_EQ(kInternalCapacity, 339);   // 8 + 16 + 339 * 12 = 4092 (340 would be 4104)
 
-    EXPECT_EQ(sizeof(LeafNode), 4096u);
+    EXPECT_EQ(sizeof(LeafNode), 4088u);
+    // 4092 bytes of data, padded by the compiler to 4096: a struct's size is
+    // rounded up to a multiple of its strictest member alignment (8, for the
+    // int64 keys) so that arrays of it stay aligned.
     EXPECT_EQ(sizeof(InternalNode), 4096u);
 }
 

@@ -21,4 +21,17 @@ using frame_id_t = std::int32_t;
 
 constexpr frame_id_t kInvalidFrameId = -1;
 
+// Log Sequence Number: the byte offset of a log record in the log file.
+// Offsets only grow, so a bigger LSN always means "written later".
+// 0 is never a real record (the log file starts with a 16-byte file
+// header), so 0 means "no log record", e.g. the LSN of a fresh page.
+using lsn_t = std::uint64_t;
+
+constexpr lsn_t kInvalidLsn = 0;
+
+// Transaction id. 0 = "no transaction" (e.g. checkpoint records).
+using txn_id_t = std::uint64_t;
+
+constexpr txn_id_t kInvalidTxnId = 0;
+
 }  // namespace minidb

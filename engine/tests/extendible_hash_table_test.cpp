@@ -251,7 +251,7 @@ TEST_F(ExtendibleHashTest, RandomInsertsAndRemovesMatchStdMap) {
 
 
 // Real bucket size, enough keys to need more than one directory page
-// (global depth > 10 means > 1024 entries).
+// (global depth > 9 means > 512 entries = more than one directory page).
 TEST_F(ExtendibleHashTest, GrowsPastOneDirectoryPage) {
     DiskManager dm(path_);
     BufferPoolManager bpm(1024, &dm);
@@ -319,7 +319,7 @@ TEST_F(ExtendibleHashTest, IdentityHashBlowsUpDirectoryOnPatternedKeys) {
 
 
 // Two keys whose hashes agree on the low 20 bits can never be separated
-// within kMaxGlobalDepth = 19 bits: must throw, not loop forever.
+// within kMaxGlobalDepth = 18 bits: must throw, not loop forever.
 TEST_F(ExtendibleHashTest, UnsplittableBucketThrowsAtMaxDepth) {
     DiskManager dm(path_);
     BufferPoolManager bpm(64, &dm);
