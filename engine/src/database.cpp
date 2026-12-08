@@ -1,0 +1,139 @@
+#include "minidb/database.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+#include "minidb/crc32.h"
+
+namespace minidb {
+
+namespace {
+
+// Master record layout (24 bytes): magic(8) | checkpoint LSN(8) | crc32 of the first 16(4) | pad(4)
+constexpr char kMasterMagic[8] = {'M', 'D', 'B', 'M', 'S', 'T', 'R', '1'};
+constexpr std::size_t kMasterSize = 24;
+
+std::string DirectoryOf(const std::string& path) {
+    std::size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+}
+
+[[noreturn]] void ThrowErrno(const std::string& what) {
+    throw std::runtime_error(what + ": " + std::strerror(errno));
+}
+
+}  // namespace
+
+
+lsn_t Database::ReadMasterRecord(const std::string& path) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return kInvalidLsn;   // never checkpointed
+    }
+    char buf[kMasterSize];
+    ssize_t n = ::pread(fd, buf, sizeof(buf), 0);
+    ::close(fd);
+
+    if (n != static_cast<ssize_t>(kMasterSize) || std::memcmp(buf, kMasterMagic, 8) != 0) {
+        return kInvalidLsn;
+    }
+    std::uint32_t crc;
+    std::memcpy(&crc, buf + 16, 4);
+    if (crc != Crc32(buf, 16)) {
+        return kInvalidLsn;
+    }
+    lsn_t lsn;
+    std::memcpy(&lsn, buf + 8, 8);
+    return lsn;
+}
+
+
+void Database::WriteMasterRecord(const std::string& path, lsn_t checkpoint_lsn) {
+    char buf[kMasterSize] = {};
+    std::memcpy(buf, kMasterMagic, 8);
+    std::memcpy(buf + 8, &checkpoint_lsn, 8);
+    std::uint32_t crc = Crc32(buf, 16);
+    std::memcpy(buf + 16, &crc, 4);
+
+    // Atomic replace: write a temporary file, fsync it, rename it over the
+    // old one, fsync the directory. rename() is atomic, so after a crash the
+    // master record is either entirely old or entirely new, never half-written.
+    const std::string tmp = path + ".tmp";
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) ThrowErrno("open " + tmp);
+    if (::pwrite(fd, buf, sizeof(buf), 0) != static_cast<ssize_t>(sizeof(buf)) || ::fsync(fd) != 0) {
+        ::close(fd);
+        ThrowErrno("write " + tmp);
+    }
+    ::close(fd);
+
+    if (::rename(tmp.c_str(), path.c_str()) != 0) ThrowErrno("rename " + tmp);
+
+    // The rename itself is a change to the directory: fsync the directory so
+    // the new name survives a power loss.
+    int dir = ::open(DirectoryOf(path).c_str(), O_RDONLY);
+    if (dir >= 0) {
+        ::fsync(dir);
+        ::close(dir);
+    }
+}
+
+
+Database::Database(const std::string& prefix, DatabaseOptions options) : prefix_(prefix) {
+    disk_ = std::make_unique<DiskManager>(prefix + ".db");
+    log_ = std::make_unique<LogManager>(prefix + ".wal");
+    log_->SetFsyncEnabled(options.fsync);
+    if (options.durable_observer) log_->SetDurableObserver(options.durable_observer);
+    if (options.append_observer) log_->SetAppendObserver(options.append_observer);
+
+    bpm_ = std::make_unique<BufferPoolManager>(options.pool_frames, disk_.get(), options.policy, log_.get());
+    txns_ = std::make_unique<TransactionManager>(log_.get(), bpm_.get());
+
+    RecoveryManager recovery(disk_.get(), log_.get(), bpm_.get(), txns_.get());
+    recovery_ = recovery.Recover(ReadMasterRecord(prefix + ".master"));
+
+    // Start the new life from a clean checkpoint, so a crash soon after
+    // opening does not have to repeat this recovery's work.
+    Checkpoint();
+}
+
+
+Database::~Database() {
+    try {
+        Checkpoint();
+    } catch (...) {
+        // Nothing sensible to do in a destructor; the log still has everything
+        // and the next open will recover.
+    }
+}
+
+
+lsn_t Database::Checkpoint() {
+    // 1. WAL rule for everything we are about to write.
+    log_->FlushAll();
+
+    // 2. All changes so far reach the data file, and the data file is fsynced:
+    //    from now on, no log record before the checkpoint is needed for REDO.
+    bpm_->FlushAllPages();
+    disk_->Sync();
+
+    // 3. The checkpoint record lists running transactions (their older
+    //    records are still needed for UNDO) and the next transaction id.
+    LogRecord record;
+    record.type = LogRecordType::kCheckpoint;
+    record.active_txns = txns_->ActiveTransactions();
+    record.next_txn_id = txns_->NextTxnId();
+    lsn_t lsn = log_->Append(record, nullptr);
+    log_->FlushUntil(lsn);
+
+    // 4. Only now, with the checkpoint record durable, publish it.
+    WriteMasterRecord(prefix_ + ".master", lsn);
+    return lsn;
+}
+
+}  // namespace minidb

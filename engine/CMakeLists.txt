@@ -9,6 +9,9 @@ add_library(minidb_engine
     src/log_record.cpp
     src/log_manager.cpp
     src/page_guard.cpp
+    src/transaction_manager.cpp
+    src/recovery_manager.cpp
+    src/database.cpp
 )
 
 # PUBLIC: anything linking minidb_engine can write #include "minidb/..."

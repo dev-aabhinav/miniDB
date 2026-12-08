@@ -1,0 +1,83 @@
+#include "minidb/transaction_manager.h"
+
+#include <stdexcept>
+
+#include "minidb/log_record.h"
+#include "minidb/recovery_manager.h"
+
+namespace minidb {
+
+Transaction* TransactionManager::Begin() {
+    auto txn = std::make_unique<Transaction>(next_txn_id_++);
+    Transaction* raw = txn.get();
+    active_[raw->id] = std::move(txn);
+
+    LogRecord record;
+    record.type = LogRecordType::kBegin;
+    log_->Append(record, raw);
+    return raw;
+}
+
+
+void TransactionManager::Commit(Transaction* txn) {
+    LogRecord record;
+    record.type = LogRecordType::kCommit;
+    lsn_t lsn = log_->Append(record, txn);
+
+    // The commit point. Before this fsync returns, a crash rolls the
+    // transaction back; after it, a crash must preserve it. The data pages
+    // themselves can be written much later (no-force): redo will repeat them.
+    log_->FlushUntil(lsn);
+
+    txn->state = TransactionState::kCommitted;
+    active_.erase(txn->id);   // destroys *txn
+}
+
+
+void TransactionManager::Abort(Transaction* txn) {
+    // Walk this transaction's records newest -> oldest via prev_lsn / undo_next.
+    lsn_t next = txn->prev_lsn;
+    while (next != kInvalidLsn) {
+        std::optional<LogRecord> record = log_->ReadRecord(next);
+        if (!record) {
+            throw std::runtime_error("rollback: missing log record at LSN " + std::to_string(next));
+        }
+        next = UndoRecord(*record, txn, bpm_, log_);
+    }
+    FinishRollback(txn);
+}
+
+
+void TransactionManager::FinishRollback(Transaction* txn) {
+    LogRecord record;
+    record.type = LogRecordType::kAbort;
+    log_->Append(record, txn);
+    // Not forced: if this ABORT is lost in a crash, recovery simply sees an
+    // unfinished rollback and completes it (the CLRs make that cheap).
+
+    txn->state = TransactionState::kAborted;
+    active_.erase(txn->id);
+}
+
+
+std::vector<std::pair<txn_id_t, lsn_t>> TransactionManager::ActiveTransactions() const {
+    std::vector<std::pair<txn_id_t, lsn_t>> out;
+    for (const auto& [id, txn] : active_) {
+        out.emplace_back(id, txn->prev_lsn);
+    }
+    return out;
+}
+
+
+Transaction* TransactionManager::Adopt(txn_id_t id, lsn_t last_lsn) {
+    auto txn = std::make_unique<Transaction>(id);
+    txn->prev_lsn = last_lsn;
+    Transaction* raw = txn.get();
+    active_[id] = std::move(txn);
+    if (id >= next_txn_id_) {
+        next_txn_id_ = id + 1;
+    }
+    return raw;
+}
+
+}  // namespace minidb

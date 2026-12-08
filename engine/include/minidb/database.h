@@ -1,0 +1,88 @@
+#pragma once
+
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "minidb/buffer_pool_manager.h"
+#include "minidb/config.h"
+#include "minidb/disk_manager.h"
+#include "minidb/log_manager.h"
+#include "minidb/recovery_manager.h"
+#include "minidb/transaction.h"
+#include "minidb/transaction_manager.h"
+
+namespace minidb {
+
+struct DatabaseOptions {
+    std::size_t pool_frames = 1024;                        // 4 MB of buffer pool
+    ReplacementPolicy policy = ReplacementPolicy::kLRU2;
+    bool fsync = true;                                     // false: benchmarks only, NOT durable
+
+    // Tests only (installed before recovery runs, so they see recovery too).
+    std::function<void(lsn_t)> durable_observer;
+    LogManager::AppendObserver append_observer;
+};
+
+
+// One database = three files with a common prefix:
+//
+//   <prefix>.db      data pages (DiskManager)
+//   <prefix>.wal     write-ahead log (LogManager)
+//   <prefix>.master  LSN of the last complete checkpoint (tiny, replaced atomically)
+//
+// Opening runs crash recovery. Closing (the destructor) takes a checkpoint
+// so the next open has almost nothing to recover. A crash (kill -9, power
+// loss) skips the destructor: the next open recovers from the log.
+//
+// Not thread-safe.
+class Database {
+public:
+    explicit Database(const std::string& prefix, DatabaseOptions options = {});
+    ~Database();
+
+    Database(const Database&) = delete;
+    Database& operator=(const Database&) = delete;
+
+    Transaction* Begin() { return txns_->Begin(); }
+    void Commit(Transaction* txn) { txns_->Commit(txn); }
+    void Abort(Transaction* txn) { txns_->Abort(txn); }
+
+    // Sharp checkpoint. Must be called between operations (not inside one):
+    //   1. force the log, 2. write every dirty page and fsync the data file,
+    //   3. append CHECKPOINT (with the running transactions) and force it,
+    //   4. point the master record at it.
+    // Afterwards recovery starts reading the log at the checkpoint.
+    lsn_t Checkpoint();
+
+    BufferPoolManager* Bpm() { return bpm_.get(); }
+    LogManager* Log() { return log_.get(); }
+    DiskManager* Disk() { return disk_.get(); }
+    TransactionManager* Txns() { return txns_.get(); }
+
+    // What the recovery at open did (empty-ish for a fresh database).
+    const RecoveryStats& LastRecovery() const { return recovery_; }
+
+    const std::string& Prefix() const { return prefix_; }
+
+    // The master record: LSN of the last complete checkpoint, or kInvalidLsn
+    // if the file is missing or damaged (then recovery scans the whole log).
+    static lsn_t ReadMasterRecord(const std::string& path);
+    static void WriteMasterRecord(const std::string& path, lsn_t checkpoint_lsn);
+
+private:
+    std::string prefix_;
+
+    // Declaration order = construction order; destruction runs in REVERSE.
+    // The buffer pool must be destroyed (it flushes dirty pages, which needs
+    // the log for the WAL rule) before the log manager and the disk manager.
+    std::unique_ptr<DiskManager> disk_;
+    std::unique_ptr<LogManager> log_;
+    std::unique_ptr<BufferPoolManager> bpm_;
+    std::unique_ptr<TransactionManager> txns_;
+
+    RecoveryStats recovery_;
+};
+
+}  // namespace minidb
