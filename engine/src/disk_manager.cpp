@@ -120,6 +120,16 @@ page_id_t DiskManager::AllocatePage() {
 }
 
 
+void DiskManager::EnsurePage(page_id_t page_id) {
+    if (page_id < 0) {
+        throw std::out_of_range("invalid page id " + std::to_string(page_id));
+    }
+    if (page_id >= num_pages_) {
+        num_pages_ = page_id + 1;
+    }
+}
+
+
 void DiskManager::Sync() {
     if (::fsync(fd_) != 0) {
         ThrowErrno("fsync");

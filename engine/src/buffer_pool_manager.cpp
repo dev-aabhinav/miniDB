@@ -2,14 +2,17 @@
 
 #include <cstring>
 
+#include "minidb/page_header.h"
+
 #include "minidb/lru_k_replacer.h"
 #include "minidb/lru_replacer.h"
 
 namespace minidb {
 
 BufferPoolManager::BufferPoolManager(std::size_t pool_size, DiskManager* disk_manager,
-                                     ReplacementPolicy policy)
+                                     ReplacementPolicy policy, LogManager* log_manager)
     : disk_manager_(disk_manager),
+      log_manager_(log_manager),
       memory_(pool_size * kPageSize),
       pages_(pool_size) {
 
@@ -48,6 +51,23 @@ BufferPoolManager::~BufferPoolManager() {
 }
 
 
+void BufferPoolManager::WriteBack(const Page& page) {
+    if (log_manager_ != nullptr) {
+        lsn_t page_lsn = GetPageLsn(page.data_);
+
+        // If the page's newest change is not durable in the log yet, force
+        // the log first. Otherwise a crash right after this write would leave
+        // a change on disk that no durable log record describes, and
+        // recovery could not undo it if its transaction never committed.
+        if (page_lsn != kInvalidLsn && page_lsn >= log_manager_->DurableEnd()) {
+            ++wal_forced_flushes_;
+        }
+        log_manager_->FlushUntil(page_lsn);
+    }
+    disk_manager_->WritePage(page.page_id_, page.data_);
+}
+
+
 frame_id_t BufferPoolManager::GetFreeFrame() {
     // 1) A never-used frame: no eviction needed.
     if (!free_list_.empty()) {
@@ -68,7 +88,7 @@ frame_id_t BufferPoolManager::GetFreeFrame() {
 
     // Dirty victim: its changes exist only in memory, so save them first.
     if (old.is_dirty_) {
-        disk_manager_->WritePage(old.page_id_, old.data_);
+        WriteBack(old);
     }
 
     page_table_.erase(old.page_id_);
@@ -177,7 +197,7 @@ bool BufferPoolManager::FlushPage(page_id_t page_id) {
 
     Page& page = pages_[found->second];
 
-    disk_manager_->WritePage(page.page_id_, page.data_);
+    WriteBack(page);
     page.is_dirty_ = false;
 
     return true;
@@ -189,7 +209,7 @@ void BufferPoolManager::FlushAllPages() {
         Page& page = pages_[f];
 
         if (page.is_dirty_) {
-            disk_manager_->WritePage(pid, page.data_);
+            WriteBack(page);
             page.is_dirty_ = false;
         }
     }

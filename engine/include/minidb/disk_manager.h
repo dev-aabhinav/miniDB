@@ -33,6 +33,11 @@ public:
     // Reserves a new page id at the end of the file and returns it.
     page_id_t AllocatePage();
 
+    // Recovery only: the log mentions page_id, which may lie beyond the end
+    // of the file (allocated before the crash but never written). Makes it a
+    // valid id; it reads as zeros until written. No-op if it already exists.
+    void EnsurePage(page_id_t page_id);
+
     // Forces written pages to stable storage (fsync).
     void Sync();
 

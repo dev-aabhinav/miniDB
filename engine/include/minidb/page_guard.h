@@ -1,10 +1,12 @@
 #pragma once
 
+#include <memory>
 #include <utility>
 
 #include "minidb/buffer_pool_manager.h"
 #include "minidb/config.h"
 #include "minidb/page.h"
+#include "minidb/transaction.h"
 
 namespace minidb {
 
@@ -12,6 +14,15 @@ namespace minidb {
 // goes out of scope (normal return, early return or exception).
 //
 // Move-only: a copy would unpin the same page twice.
+//
+// Writing a page (M2): call BeginWrite(txn) BEFORE changing any byte.
+//   - Without a log manager, BeginWrite just means "this page will be dirty".
+//   - With a log manager, it snapshots the page. When the guard is released,
+//     the bytes that changed are compared with the snapshot and appended to
+//     the log as ONE kPageWrite record (before and after images of the
+//     smallest byte range covering every change), and that record's LSN is
+//     stored in the page header. So index code stays unaware of the log
+//     format: it declares its intent, edits the structs, and the guard logs.
 class PageGuard {
 public:
     PageGuard() = default;
@@ -26,35 +37,53 @@ public:
 
     // Move: take over the other guard's page; the other guard becomes empty.
     PageGuard(PageGuard&& other) noexcept
-        : bpm_(other.bpm_), page_(other.page_), dirty_(other.dirty_) {
+        : bpm_(other.bpm_),
+          page_(other.page_),
+          dirty_(other.dirty_),
+          writing_(other.writing_),
+          txn_(other.txn_),
+          snapshot_(std::move(other.snapshot_)) {
         other.page_ = nullptr;
+        other.writing_ = false;
     }
 
     PageGuard& operator=(PageGuard&& other) noexcept {
         if (this != &other) {
-            Release();  // unpin the page we held before taking the new one
+            Release();  // unpin (and log) the page we held before taking the new one
 
             bpm_ = other.bpm_;
             page_ = other.page_;
             dirty_ = other.dirty_;
+            writing_ = other.writing_;
+            txn_ = other.txn_;
+            snapshot_ = std::move(other.snapshot_);
 
             other.page_ = nullptr;
+            other.writing_ = false;
         }
         return *this;
     }
 
 
     // Unpin now instead of waiting for the destructor. Safe to call twice.
-    void Release() {
-        if (page_ != nullptr) {
-            bpm_->UnpinPage(page_->GetPageId(), dirty_);
-            page_ = nullptr;
-            dirty_ = false;
-        }
-    }
+    //
+    // If the page was being written under a log manager, this is where its
+    // log record is appended. If that append fails (the log file cannot be
+    // written), an exception escapes a noexcept destructor and the process
+    // terminates. That is deliberate: an engine that cannot write its log
+    // cannot keep its durability promise, so stopping is the safe outcome
+    // (Postgres does the same: a WAL write failure is a PANIC).
+    void Release();
 
-    // "I modified this page": it will be written back before eviction.
-    void MarkDirty() { dirty_ = true; }
+    // "I am about to modify this page as part of transaction txn."
+    // Must be called before the first byte changes. Idempotent.
+    // With a log manager, txn must not be null (throws std::logic_error).
+    void BeginWrite(Transaction* txn);
+
+    // M1 API, kept for code that does not log (the hash table, tests).
+    // Under a log manager this throws std::logic_error: a change made without
+    // BeginWrite could not be logged, and recovery would silently lose it.
+    void MarkDirty();
 
 
     bool IsValid() const { return page_ != nullptr; }
@@ -82,9 +111,17 @@ public:
     }
 
 private:
+    // Appends the kPageWrite record for the bytes that changed since
+    // BeginWrite and stamps its LSN into the page. Returns false if nothing changed.
+    bool LogChanges();
+
     BufferPoolManager* bpm_ = nullptr;
     Page* page_ = nullptr;
     bool dirty_ = false;
+
+    bool writing_ = false;                 // BeginWrite was called
+    Transaction* txn_ = nullptr;           // whose change this is
+    std::unique_ptr<char[]> snapshot_;     // page bytes at BeginWrite (only with a log manager)
 };
 
 

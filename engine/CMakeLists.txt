@@ -8,6 +8,7 @@ add_library(minidb_engine
     src/extendible_hash_table.cpp
     src/log_record.cpp
     src/log_manager.cpp
+    src/page_guard.cpp
 )
 
 # PUBLIC: anything linking minidb_engine can write #include "minidb/..."
@@ -25,6 +26,7 @@ if(MINIDB_BUILD_TESTS)
         tests/b_plus_tree_insert_test.cpp
         tests/b_plus_tree_delete_test.cpp
         tests/extendible_hash_table_test.cpp
+        tests/wal_test.cpp
     )
     target_link_libraries(unit_tests PRIVATE minidb_engine GTest::gtest_main)
 
