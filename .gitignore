@@ -1,0 +1,30 @@
+# Build trees (build/, build-asan/, build-tsan/, ...)
+build*/
+cmake-build-*/
+
+# Database and log files created by tests, benchmarks and local runs
+*.db
+*.log
+*.wal
+data/
+
+# Benchmark scratch output
+cachegrind_runs/
+cachegrind.out.*
+perf.data*
+
+# Frontend
+node_modules/
+web/dist/
+.vercel/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# Local environment files (may contain secrets)
+.env
+.env.*
+!.env.example
