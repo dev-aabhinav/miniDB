@@ -218,6 +218,23 @@ TEST_F(ServerTest, ForwardedForCannotBeSpoofed) {
 }
 
 
+// A query event carries the statement's first word, uppercased and capped:
+// a visitor must not be able to put large text into everyone's event stream.
+TEST_F(ServerTest, QueryEventsCarryAShortStatementKind) {
+    std::string token = NewToken();
+    Query(token, "select COUNT(*) FROM users");
+    Query(token, std::string(5000, 'x'));   // a syntax error, one huge "word"
+    std::vector<Event> events = db_->Events()->Since(0, EventLog::kCapacity);
+    std::vector<std::string> kinds;
+    for (const Event& e : events) {
+        if (e.type == EventType::kQuery) kinds.push_back(e.detail);
+    }
+    ASSERT_EQ(kinds.size(), 2u);
+    EXPECT_EQ(kinds[0], "SELECT");
+    EXPECT_EQ(kinds[1], std::string(16, 'X'));
+}
+
+
 TEST_F(ServerTest, IntrospectionEndpoints) {
     std::string token = NewToken();
     // 17-byte keys: 162 per leaf, so 300 keys are a root and 2 leaves.

@@ -2,6 +2,7 @@
 
 #include <httplib.h>
 
+#include <cctype>
 #include <deque>
 #include <optional>
 #include <thread>
@@ -257,8 +258,13 @@ void ApiServer::Routes() {
             return;
         }
         sql::QueryResult r = v->session->Execute(req.body);
+        // The event names the statement's first word ("SELECT"), at most 16
+        // characters: it is the visitor's own text, and the ring buffer and
+        // every viewer's stream carry it. An unbounded word would let one
+        // visitor put 16 KB into each of the 4,096 events.
         std::string kind = req.body.substr(req.body.find_first_not_of(" \t\r\n"));
-        kind = kind.substr(0, kind.find_first_of(" \t\r\n;("));
+        kind = kind.substr(0, std::min<std::size_t>(16, kind.find_first_of(" \t\r\n;(")));
+        for (char& c : kind) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         db_->Events()->Publish(EventType::kQuery, static_cast<std::int64_t>(r.elapsed_ms * 1000), r.ok ? 1 : 0, kind);
 
         JsonWriter w;
