@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M5 (tables in slotted pages, catalog, secondary indexes on any columns). Sections marked *planned* describe
+> **Version:** M6 (SQL: parser, binder, cost-based planner, Volcano executors, sessions, EXPLAIN). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -20,7 +20,7 @@ must not tear the same page out of each other's hands (latches and locks). Visit
 flowchart TD
     WEB["Web dashboard (React) - planned M8"] -->|HTTP JSON + SSE| API
     API["API server (cpp-httplib) - planned M7"] --> SQL
-    SQL["SQL: lexer, parser, binder, planner, executors - planned M6"] --> CAT
+    SQL["SQL: lexer, parser, binder, cost-based planner, executors, sessions - BUILT"] --> CAT
     CAT["Catalog, table heap (slotted pages), TableManager, secondary indexes - BUILT"] --> TXN
     TXN["Transactions: strict 2PL lock manager + TransactionalTree - BUILT"] --> IDX
     IDX["Indexes: B+ tree, extendible hash - BUILT"] --> BPM
@@ -66,7 +66,14 @@ enforceable in one place.
 | Slotted page | `slotted_page.*` | Variable-length rows; slots stay put while rows move (compaction); tombstones record the deleting transaction. |
 | Table heap | `table_heap.*` | A table's rows in a chain of slotted pages; logged insert/delete with logical undo by RID (ADR 0026). |
 | Catalog | `catalog.*` | Page 0 header + three system tables (`mdb_tables`, `mdb_columns`, `mdb_indexes`); CREATE TABLE / CREATE INDEX in their own transaction (ADR 0027). |
-| TableManager | `table_manager.*` | Insert / Delete / Get / Scan / IndexScan inside a transaction: keeps the heap and every index in step; table, row and unique-key locks (ADR 0028). |
+| TableManager | `table_manager.*` | Insert / Delete / DeleteIf / Get / Scan(Each) / IndexScan(Each) inside a transaction: keeps the heap and every index in step; table, row and unique-key locks (ADR 0028). |
+| SQL lexer and parser | `sql/lexer.*`, `sql/parser.*`, `sql/ast.h` | Tokens with positions; recursive descent, one function per rule; errors say what, found and where (ADR 0006). |
+| Binder and expressions | `sql/binder.*`, `sql/expression.*` | Names -> row positions, type checks; evaluation with three-valued logic and overflow checks. |
+| Statistics | `sql/stats.*` | Rows, pages, min / max / distinct / NULLs per column; ANALYZE or automatic after 20% change. |
+| Planner | `sql/planner.*` | Cost model (calibrated on `bench_sql`): access path, join order and method, sort elimination, LIMIT budget (ADR 0029). |
+| Executors | `sql/executor.*` | Volcano iterators that double as plan nodes: SeqScan, IndexScan, Filter, NestedLoopJoin, IndexNestedLoopJoin, Sort, Limit, Count, Project (ADR 0030). |
+| Session | `sql/session.*` | Runs SQL text: autocommit or BEGIN/COMMIT/ROLLBACK, DML, DDL, EXPLAIN [ANALYZE]; errors as results (ADR 0031). |
+| SQL shell | `tools/sql_shell.cpp` | `minidb_sql <db>`: interactive or scripted SQL. |
 
 ## 4. Data flow: life of an index operation
 
@@ -281,6 +288,34 @@ sequenceDiagram
     Note over TM,I: a UNIQUE conflict: remove what this statement added, then DuplicateKeyError
 ```
 
+### 4.6c Life of a SQL query (M6)
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant S as Session
+    participant P as Parser
+    participant B as Binder
+    participant PL as Planner (+ statistics)
+    participant E as Executors
+    participant TM as TableManager
+    C->>S: "SELECT name FROM users WHERE age > 30 ORDER BY age LIMIT 5"
+    S->>P: tokens -> AST (or "expected ... at line 1, column 27")
+    S->>S: autocommit: Begin(SERIALIZABLE)
+    S->>PL: PlanSelect(AST)
+    PL->>B: bind names and types
+    PL->>PL: candidates: full scan, index on age (ordered), cost incl. sort and LIMIT
+    PL-->>S: Limit 5 -> Project name -> IndexScan users_age (stop after 5)
+    S->>E: Open / Next until done
+    E->>TM: IndexScanEach (S on the table, stops after 5 rows)
+    S->>S: Commit (releases the read lock)
+    S-->>C: rows (or the plan, for EXPLAIN)
+```
+
+UPDATE / DELETE: the planner picks the access path for the WHERE; the session collects the matching RIDs,
+then for each calls `DeleteIf` (X lock, re-read, re-check WHERE) and, for UPDATE, inserts the new version
+computed from the locked row.
+
 ### 4.7 Life of a transaction with locks
 
 ```mermaid
@@ -324,6 +359,8 @@ until they hold the next one (crabbing).
 | Transaction locks (logical, M4) | lock manager | tree / key values for a transaction | until commit is durable or rollback finished |
 | Table locks (logical, M5) | lock manager | table (S for reads, IX for writes), rows (X by RID), unique key values (X) | as above; READ COMMITTED read locks: one statement |
 | Catalog latch | `shared_mutex` + DDL `mutex` | the in-memory table/index lists | shared per lookup; exclusive while DDL publishes |
+| Statistics mutex | `mutex` | the planner's per-table statistics | each lookup / update (the ANALYZE scan runs outside it) |
+| Session | none (one per client thread) | its open transaction | - |
 
 **Lock hierarchy** (always acquired in this order, never the reverse, so no cycle is possible):
 transaction locks (all taken before the operation starts) -> checkpoint latch -> hash directory latch ->

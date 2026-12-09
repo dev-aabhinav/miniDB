@@ -3,13 +3,15 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M5 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> **Status: M6 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
 > extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
 > crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
 > strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
 > slotted pages, a crash-safe catalog, and secondary indexes (unique or not) on any columns. Stress
 > testing in M5 found and fixed two rare recovery bugs in the multi-threaded crash scenario (details
-> in the benchmarks section). SQL, the API, the dashboard and deployment are in progress.
+> in the benchmarks section). M6 added SQL: a hand-written parser, a cost-based planner (whose
+> choices are checked against measured timings), Volcano executors, joins, transactions and EXPLAIN
+> ANALYZE. The API, the dashboard and deployment are in progress.
 > Live demo: not deployed yet.
 
 ## Features
@@ -27,7 +29,8 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | Tables: INTEGER / VARCHAR(n) / NULL, rows in slotted pages, logged with rollback by row id | done |
 | Catalog in system tables (page 0), CREATE TABLE / CREATE INDEX | done |
 | Secondary indexes on any columns (composite, UNIQUE), index scans with prefix ranges | done |
-| Mini SQL with `EXPLAIN` | planned (M6) |
+| SQL: CREATE TABLE / INDEX, INSERT, SELECT (WHERE, two-table JOIN, ORDER BY, LIMIT, COUNT(*)), UPDATE, DELETE, BEGIN / COMMIT / ROLLBACK, ANALYZE | done |
+| Cost-based planner with statistics; `EXPLAIN` and `EXPLAIN ANALYZE` | done |
 | HTTP API + live event stream | planned (M7) |
 | Web dashboard (query console, tree view, buffer pool, crash test, performance) | planned (M8) |
 
@@ -54,6 +57,18 @@ Long crash test (forks and kills a child 200 times, verifies every recovery):
 
 ```bash
 ./build/crash_test 200 0 1 25000 4   # 200 kills, power loss off (1 = on), seed 1, max delay us, 4 threads
+```
+
+SQL shell:
+
+```bash
+./build/minidb_sql mydb
+```
+```sql
+CREATE TABLE users (id INTEGER NOT NULL, name VARCHAR(20), age INTEGER);
+CREATE UNIQUE INDEX users_id ON users (id);
+INSERT INTO users VALUES (1, 'ann', 31), (2, 'bo', 25);
+EXPLAIN ANALYZE SELECT name FROM users WHERE id = 2;
 ```
 
 Docker: not available yet (M10).
@@ -109,7 +124,15 @@ commands and machine specs are in [`bench/results/`](bench/results/).
 | Range query, index scan time / full scan time, at 1% / 10% / 30% / 100% of rows | 0.05x / 0.38x / 1.05x / 3.4x |
 | B+ tree, 1 thread, after the byte-key change vs before (read-heavy / mixed / write-heavy) | -10% / -7% / -27% ([results](bench/results/tree_bytes_keys_2026-12-09.md)) |
 
-SQL benchmarks: not measured yet (M6). Index-only results from the
+**SQL** ([`sql_2026-12-09.md`](bench/results/sql_2026-12-09.md), 100,000 rows, 1 thread, fsync off)
+
+| Measurement | Result |
+|---|---|
+| Planner's index-vs-scan choice within 10% of the faster measured path, selectivity 0.1% to 100% | 10 / 10 after recalibrating one constant (9 / 10 before; the benchmark caught it); in-sample, see the file |
+| Join with a selective filter: index nested loop vs nested loop | 0.9 ms vs 737 ms |
+| `SELECT * FROM users WHERE id = k` through SQL (parse, plan, execute, autocommit) | 6.8 us |
+| Single-row INSERT statements (table with 2 indexes) | 16,000 / s |
+| Random queries checked against a brute-force reference (differential tests, 40 seeds) | ~40,000, all equal | Index-only results from the
 original engine (before the page-LSN layout change) are kept in `bench/results/` with their dates.
 
 ## Repository map
