@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -18,6 +19,7 @@
 #include "minidb/database.h"
 #include "minidb/sql/session.h"
 #include "minidb_server/api.h"
+#include "minidb_server/checkpointer.h"
 #include "minidb_server/crash_lab.h"
 #include "minidb_server/json.h"
 #include "minidb_server/load_test.h"
@@ -396,6 +398,36 @@ TEST_F(ServerTest, BodylessPostsAnswerAtOnce) {
         // /api/session creates one (201); the others need a token (401).
         EXPECT_TRUE(Has(buf, "HTTP/1.1 201") || Has(buf, "HTTP/1.1 401")) << path << ": " << buf;
     }
+}
+
+
+// The server's background checkpointer keeps the log short: it checkpoints
+// once enough log has been written, and each quiet checkpoint truncates.
+TEST(CheckpointerTest, CheckpointsTruncateTheLogWhileTheServerRuns) {
+    std::string prefix = "checkpointer_test_" + std::to_string(::getpid());
+    crashtest::RemoveDatabaseFiles(prefix);
+    {
+        Database db(prefix);
+        sql::Session s(&db);
+        ASSERT_TRUE(s.Execute("CREATE TABLE t (id INTEGER NOT NULL, pad VARCHAR(100))").ok);
+        ASSERT_TRUE(s.Execute("CREATE UNIQUE INDEX t_id ON t (id)").ok);
+        Checkpointer cp(&db, 64 * 1024, std::chrono::milliseconds(50));
+        std::uint64_t peak = 0;
+        for (int i = 0; i < 400; ++i) {
+            ASSERT_TRUE(s.Execute("INSERT INTO t VALUES (" + std::to_string(i) + ", '" + std::string(90, 'p') + "')").ok);
+            struct stat st {};
+            ::stat((prefix + ".wal").c_str(), &st);
+            peak = std::max<std::uint64_t>(peak, static_cast<std::uint64_t>(st.st_size));
+            if (i % 50 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        }
+        EXPECT_GT(cp.Checkpoints(), 0u);
+        EXPECT_GT(db.Log()->Truncations(), 1u);
+        // 400 logged inserts write well over a megabyte; the file never got near it.
+        EXPECT_GT(db.Log()->BytesAppended(), 1'000'000u);
+        EXPECT_LT(peak, 1'000'000u) << "peak log file size";
+        EXPECT_EQ(s.Execute("SELECT COUNT(*) FROM t").rows[0][0].integer, 400);
+    }
+    crashtest::RemoveDatabaseFiles(prefix);
 }
 
 

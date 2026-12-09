@@ -23,6 +23,7 @@
 
 #include "minidb/database.h"
 #include "minidb_server/api.h"
+#include "minidb_server/checkpointer.h"
 #include "minidb_server/crash_lab.h"
 #include "minidb_server/seed.h"
 #include "minidb_server/visitors.h"
@@ -99,6 +100,8 @@ int Run(int argc, char** argv) {
     std::printf("miniDB: recovery %.1f ms, %llu loser(s)\n", rs.total_ms, static_cast<unsigned long long>(rs.losers));
     if (server::SeedSharedData(&db)) std::printf("miniDB: created the shared demo tables\n");
 
+    // Periodic checkpoints keep the log short while the server runs (M9).
+    server::Checkpointer checkpointer(&db);
     server::VisitorManager visitors(&db, server::VisitorLimits{});
     server::CrashLabOptions lab_options;
     lab_options.worker_path = SelfDir() + "/minidb_crashlab";

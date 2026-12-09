@@ -20,7 +20,7 @@ void Must(sql::Session& s, const std::string& q) {
 // statement, one transaction each).
 class BatchInserter {
 public:
-    BatchInserter(sql::Session* s, std::string table) : s_(s), table_(std::move(table)) {}
+    BatchInserter(Database* db, sql::Session* s, std::string table) : db_(db), s_(s), table_(std::move(table)) {}
     ~BatchInserter() = default;
     void Add(const std::string& row) {
         batch_ += (batch_.empty() ? "" : ", ") + row;
@@ -29,11 +29,17 @@ public:
     void Flush() {
         if (!batch_.empty()) Must(*s_, "INSERT INTO " + table_ + " VALUES " + batch_);
         batch_.clear();
+        // Every 20 batches (10,000 rows), a checkpoint, which truncates the
+        // log (M9): the first start's log then never holds much more than
+        // the last 10,000 rows' worth.
+        if (++batches_ % 20 == 0) db_->Checkpoint();
     }
 
 private:
+    Database* db_;
     sql::Session* s_;
     std::string table_;
+    long batches_ = 0;
     std::string batch_;
     long n_ = 0;
 };
@@ -66,7 +72,7 @@ bool SeedSharedData(Database* db, int users, int orders) {
 
     std::mt19937_64 r(20261209);
     static const char* kCities[] = {"pune", "delhi", "mumbai", "chennai", "kolkata", "jaipur", "goa", "indore"};
-    BatchInserter u(&s, "users");
+    BatchInserter u(db, &s, "users");
     for (int i = 1; i <= users; ++i) {
         // About 3% of cities and 2% of ages unknown, so NULL handling shows.
         std::string city = (r() % 33 == 0) ? "NULL" : "'" + std::string(kCities[r() % 8]) + "'";
@@ -75,25 +81,28 @@ bool SeedSharedData(Database* db, int users, int orders) {
     }
     u.Flush();
     static const char* kStatus[] = {"new", "paid", "paid", "paid", "shipped", "shipped", "cancelled"};
-    BatchInserter o(&s, "orders");
+    BatchInserter o(db, &s, "orders");
     for (int i = 1; i <= orders; ++i) {
         o.Add("(" + std::to_string(i) + ", " + std::to_string(1 + r() % static_cast<std::uint64_t>(users)) + ", " +
               std::to_string(100 + r() % 9900) + ", '" + kStatus[r() % 7] + "')");
     }
     o.Flush();
-    BatchInserter p(&s, "products");
+    BatchInserter p(db, &s, "products");
     for (int i = 1; i <= 200; ++i) {
         p.Add("(" + std::to_string(i) + ", '" + Name(r) + " " + std::to_string(i) + "', " +
               std::to_string(50 + r() % 5000) + ")");
     }
     p.Flush();
 
-    Must(s, "CREATE UNIQUE INDEX users_id ON users (id)");
-    Must(s, "CREATE INDEX users_city_age ON users (city, age)");
-    Must(s, "CREATE UNIQUE INDEX orders_id ON orders (id)");
-    Must(s, "CREATE INDEX orders_user ON orders (user_id)");
-    Must(s, "CREATE INDEX orders_status ON orders (status)");
-    Must(s, "CREATE UNIQUE INDEX products_id ON products (id)");
+    // One checkpoint (and so a log truncation) after each index: building an
+    // index over 50,000 rows writes a lot of log.
+    for (const char* q : {"CREATE UNIQUE INDEX users_id ON users (id)", "CREATE INDEX users_city_age ON users (city, age)",
+                          "CREATE UNIQUE INDEX orders_id ON orders (id)", "CREATE INDEX orders_user ON orders (user_id)",
+                          "CREATE INDEX orders_status ON orders (status)",
+                          "CREATE UNIQUE INDEX products_id ON products (id)"}) {
+        Must(s, q);
+        db->Checkpoint();
+    }
     Must(s, "ANALYZE");
     db->Checkpoint();
     return true;

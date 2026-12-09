@@ -16,7 +16,15 @@ for i in $(seq 1 "$runs"); do
     dir="$scratch/startup_$i"
     rm -rf "$dir" && mkdir -p "$dir"
     s=$(now); "$build/minidb_server" --data "$dir" --port $port >"$dir.log" 2>&1 & pid=$!
+    # Sample the log's size every 50 ms during the first start (its peak is
+    # what a small disk must hold; M9 truncates it at checkpoints).
+    ( peak=0; while kill -0 $pid 2>/dev/null && [ ! -f "$dir.healthy" ]; do
+          sz=$(stat -c %s "$dir/minidb.wal" 2>/dev/null || echo 0); [ "$sz" -gt "$peak" ] && peak=$sz
+          echo $peak > "$dir.peak"; sleep 0.05; done ) &
+    sampler=$!
     wait_healthy; e=$(now)
+    touch "$dir.healthy"; wait $sampler
+    peak=$(cat "$dir.peak")
     first=$(echo "$e - $s" | bc)
     kill -TERM $pid; wait $pid || true
     db=$(stat -c %s "$dir/minidb.db"); wal=$(stat -c %s "$dir/minidb.wal")
@@ -24,7 +32,7 @@ for i in $(seq 1 "$runs"); do
     wait_healthy; e=$(now)
     second=$(echo "$e - $s" | bc)
     kill -TERM $pid; wait $pid || true
-    printf "run %d: first start %.2f s, data file %d bytes, log %d bytes, second start %.3f s\n" \
-        "$i" "$first" "$db" "$wal" "$second"
-    rm -rf "$dir"
+    printf "run %d: first start %.2f s, data file %d bytes, log %d bytes (peak during the first start %d), second start %.3f s\n" \
+        "$i" "$first" "$db" "$wal" "$peak" "$second"
+    rm -rf "$dir" "$dir.healthy" "$dir.peak"
 done
