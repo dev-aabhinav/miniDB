@@ -118,6 +118,7 @@ commands and machine specs are in [`bench/results/`](bench/results/).
 | All eight crash tests, 240 runs each, 6 processes in parallel (after the fixes) | 1,920 / 1,920 passed |
 | Tables with a UNIQUE and a composite index, 4 threads, random `kill -9`: row count, sum and every index exact | 300 / 300, and 300 / 300 with power loss ([results](bench/results/table_crash_test_2026-12-09.md)) |
 | Bank transfers in locked transactions (4 threads) + random `kill -9`: total exact after every recovery | 300 / 300, and 300 / 300 with power loss ([results](bench/results/bank_crash_test_2026-12-09.md)) |
+| Crash lab (M7): SQL bank transfers, worker process `kill -9`ed, recovered in a new process | 200 / 200 verified, recovery median 12.1 ms ([results](bench/results/crashlab_runs_2026-12-09.md)) |
 | Recovery time in those runs (median / p99) | 1.15 ms / 3.20 ms (kill only) |
 | Recovery time, 8.0 MB of log after the checkpoint, nothing flushed, 1,000-op loser | 67.8 ms |
 | Recovery time, 71.0 MB of log after the checkpoint, same setup | 388.0 ms |
