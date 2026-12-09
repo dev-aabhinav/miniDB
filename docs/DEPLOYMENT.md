@@ -116,5 +116,7 @@ after `docker kill` (SIGKILL) during a load test. The full stack with Caddy (dom
 certificate authority): HTTPS over HTTP/2, HTTP redirected to HTTPS, HSTS and CORS headers, live events arriving every
 250 ms through the proxy, the per-address session limit seeing the real client address, and the production build of the
 dashboard working against it in Chromium (query, crash lab). `deploy.sh` switching images and rolling back a broken
-one (exit status 1), `backup.sh` and `restore.sh`. The workflow files pass `actionlint`. **Not tested here:** the Oracle
+one (exit status 1), `backup.sh` and `restore.sh`. The workflow files pass `actionlint`. On GitHub, the deploy workflow's first run (after CI on commit 9607239) built the
+image, passed the smoke test and pushed `ghcr.io/dev-aabhinav/minidb` for amd64 and arm64; its SSH step skipped because
+no VM is configured yet. **Not tested here:** the Oracle
 VM itself, a public certificate from Let's Encrypt, Vercel, and the deploy workflow's SSH step (they need the accounts).
