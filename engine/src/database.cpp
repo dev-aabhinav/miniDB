@@ -94,10 +94,17 @@ Database::Database(const std::string& prefix, DatabaseOptions options) : prefix_
     if (options.append_observer) log_->SetAppendObserver(options.append_observer);
 
     bpm_ = std::make_unique<BufferPoolManager>(options.pool_frames, disk_.get(), options.policy, log_.get());
-    txns_ = std::make_unique<TransactionManager>(log_.get(), bpm_.get());
-
-    RecoveryManager recovery(disk_.get(), log_.get(), bpm_.get(), txns_.get());
-    recovery_ = recovery.Recover(ReadMasterRecord(prefix + ".master"));
+    // Recovery runs single-threaded and needs no locks: it uses a transaction
+    // manager without a lock manager. Normal operation then gets one with.
+    {
+        TransactionManager recovery_txns(log_.get(), bpm_.get());
+        RecoveryManager recovery(disk_.get(), log_.get(), bpm_.get(), &recovery_txns);
+        recovery_ = recovery.Recover(ReadMasterRecord(prefix + ".master"));
+        next_txn_id_after_recovery_ = recovery_txns.NextTxnId();
+    }
+    locks_ = std::make_unique<LockManager>(options.deadlock_detection_interval);
+    txns_ = std::make_unique<TransactionManager>(log_.get(), bpm_.get(), locks_.get());
+    txns_->SetNextTxnId(next_txn_id_after_recovery_);
 
     // Start the new life from a clean checkpoint, so a crash soon after
     // opening does not have to repeat this recovery's work.

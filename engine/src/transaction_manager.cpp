@@ -7,11 +7,11 @@
 
 namespace minidb {
 
-Transaction* TransactionManager::Begin() {
+Transaction* TransactionManager::Begin(IsolationLevel isolation) {
     Transaction* raw;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        auto txn = std::make_unique<Transaction>(next_txn_id_++);
+        auto txn = std::make_unique<Transaction>(next_txn_id_++, isolation);
         raw = txn.get();
         active_[raw->id] = std::move(txn);
     }
@@ -33,6 +33,9 @@ void TransactionManager::Commit(Transaction* txn) {
     // themselves can be written much later (no-force): redo will repeat them.
     log_->FlushUntil(lsn);
 
+    if (locks_ != nullptr) {
+        locks_->ReleaseAll(txn);
+    }
     txn->state = TransactionState::kCommitted;
     std::lock_guard<std::mutex> lock(mu_);
     active_.erase(txn->id);   // destroys *txn
@@ -60,6 +63,9 @@ void TransactionManager::FinishRollback(Transaction* txn) {
     // Not forced: if this ABORT is lost in a crash, recovery simply sees an
     // unfinished rollback and completes it (the CLRs make that cheap).
 
+    if (locks_ != nullptr) {
+        locks_->ReleaseAll(txn);
+    }
     txn->state = TransactionState::kAborted;
     std::lock_guard<std::mutex> lock(mu_);
     active_.erase(txn->id);

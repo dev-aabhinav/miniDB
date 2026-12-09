@@ -8,6 +8,7 @@
 
 #include "minidb/buffer_pool_manager.h"
 #include "minidb/config.h"
+#include "minidb/lock_manager.h"
 #include "minidb/log_manager.h"
 #include "minidb/transaction.h"
 
@@ -22,18 +23,24 @@ namespace minidb {
 // the id counter. One Transaction is used by one thread at a time.
 class TransactionManager {
 public:
-    TransactionManager(LogManager* log_manager, BufferPoolManager* bpm)
-        : log_(log_manager), bpm_(bpm) {}
+    // lock_manager may be null (no locking, e.g. during recovery).
+    TransactionManager(LogManager* log_manager, BufferPoolManager* bpm, LockManager* lock_manager = nullptr)
+        : log_(log_manager), bpm_(bpm), locks_(lock_manager) {}
 
     // Appends BEGIN and returns the new transaction.
-    Transaction* Begin();
+    Transaction* Begin(IsolationLevel isolation = IsolationLevel::kSerializable);
 
     // Appends COMMIT and forces the log to disk up to it. Only when this
     // returns is the transaction durable: that fsync is the moment of commit.
+    // Then (and only then) its locks are released: strict 2PL. Releasing
+    // before the commit is durable would let others read data that a crash
+    // could still take away.
     void Commit(Transaction* txn);
 
     // Undoes every change of the transaction (newest first, writing
-    // compensation records), then appends ABORT.
+    // compensation records), then appends ABORT, then releases its locks.
+    // The locks are what make logical undo safe: nobody else can have changed
+    // the keys this transaction wrote.
     void Abort(Transaction* txn);
 
     // (txn id, last LSN) of every running transaction, for checkpoints.
@@ -60,6 +67,7 @@ public:
 private:
     LogManager* log_;
     BufferPoolManager* bpm_;
+    LockManager* locks_;
     mutable std::mutex mu_;   // mutable: locked in const getters too
     txn_id_t next_txn_id_ = 1;
     std::map<txn_id_t, std::unique_ptr<Transaction>> active_;

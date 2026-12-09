@@ -8,6 +8,7 @@
 #include "minidb/buffer_pool_manager.h"
 #include "minidb/config.h"
 #include "minidb/disk_manager.h"
+#include "minidb/lock_manager.h"
 #include "minidb/log_manager.h"
 #include "minidb/recovery_manager.h"
 #include "minidb/transaction.h"
@@ -19,6 +20,10 @@ struct DatabaseOptions {
     std::size_t pool_frames = 1024;                        // 4 MB of buffer pool
     ReplacementPolicy policy = ReplacementPolicy::kLRU2;
     bool fsync = true;                                     // false: benchmarks only, NOT durable
+
+    // How often the deadlock detector looks for cycles (0 = never; tests call
+    // Locks()->RunDeadlockDetection() themselves).
+    std::chrono::milliseconds deadlock_detection_interval{20};
 
     // Tests only (installed before recovery runs, so they see recovery too).
     std::function<void(lsn_t)> durable_observer;
@@ -45,7 +50,9 @@ public:
     Database(const Database&) = delete;
     Database& operator=(const Database&) = delete;
 
-    Transaction* Begin() { return txns_->Begin(); }
+    Transaction* Begin(IsolationLevel isolation = IsolationLevel::kSerializable) {
+        return txns_->Begin(isolation);
+    }
     void Commit(Transaction* txn) { txns_->Commit(txn); }
     void Abort(Transaction* txn) { txns_->Abort(txn); }
 
@@ -60,6 +67,7 @@ public:
     LogManager* Log() { return log_.get(); }
     DiskManager* Disk() { return disk_.get(); }
     TransactionManager* Txns() { return txns_.get(); }
+    LockManager* Locks() { return locks_.get(); }
 
     // What the recovery at open did (empty-ish for a fresh database).
     const RecoveryStats& LastRecovery() const { return recovery_; }
@@ -80,9 +88,11 @@ private:
     std::unique_ptr<DiskManager> disk_;
     std::unique_ptr<LogManager> log_;
     std::unique_ptr<BufferPoolManager> bpm_;
+    std::unique_ptr<LockManager> locks_;            // destroyed after txns_ (which points to it)
     std::unique_ptr<TransactionManager> txns_;
 
     RecoveryStats recovery_;
+    txn_id_t next_txn_id_after_recovery_ = 1;
 };
 
 }  // namespace minidb
