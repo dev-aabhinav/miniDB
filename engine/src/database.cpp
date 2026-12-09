@@ -106,6 +106,9 @@ Database::Database(const std::string& prefix, DatabaseOptions options) : prefix_
     txns_ = std::make_unique<TransactionManager>(log_.get(), bpm_.get(), locks_.get());
     txns_->SetNextTxnId(next_txn_id_after_recovery_);
 
+    // Open the catalog (page 0), creating it in a new database.
+    catalog_ = std::make_unique<minidb::Catalog>(this);
+
     // Start the new life from a clean checkpoint, so a crash soon after
     // opening does not have to repeat this recovery's work.
     Checkpoint();

@@ -6,6 +6,7 @@
 #include <string>
 
 #include "minidb/buffer_pool_manager.h"
+#include "minidb/catalog.h"
 #include "minidb/config.h"
 #include "minidb/disk_manager.h"
 #include "minidb/lock_manager.h"
@@ -68,6 +69,8 @@ public:
     DiskManager* Disk() { return disk_.get(); }
     TransactionManager* Txns() { return txns_.get(); }
     LockManager* Locks() { return locks_.get(); }
+    // Tables and indexes (M5). Created with the database (page 0).
+    minidb::Catalog* Catalog() { return catalog_.get(); }
 
     // What the recovery at open did (empty-ish for a fresh database).
     const RecoveryStats& LastRecovery() const { return recovery_; }
@@ -90,6 +93,7 @@ private:
     std::unique_ptr<BufferPoolManager> bpm_;
     std::unique_ptr<LockManager> locks_;            // destroyed after txns_ (which points to it)
     std::unique_ptr<TransactionManager> txns_;
+    std::unique_ptr<minidb::Catalog> catalog_;      // destroyed first: its heaps and trees use the pool
 
     RecoveryStats recovery_;
     txn_id_t next_txn_id_after_recovery_ = 1;

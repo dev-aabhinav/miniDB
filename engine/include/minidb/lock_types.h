@@ -59,6 +59,13 @@ struct ResourceId {
     static ResourceId Tree(page_id_t tree_id) { return {Kind::kTree, tree_id, 0}; }
     static ResourceId Key(page_id_t tree_id, std::int64_t k) { return {Kind::kKey, tree_id, k}; }
 
+    // Tables (M5) use the same two levels: the whole table is an object like
+    // a tree, named by its heap's first page id (page ids are unique, so a
+    // table and a tree never share a name), and a row is a "key" whose value
+    // is its packed RID.
+    static ResourceId Table(page_id_t first_page) { return Tree(first_page); }
+    static ResourceId Row(page_id_t first_page, std::int64_t packed_rid) { return Key(first_page, packed_rid); }
+
     bool operator==(const ResourceId& o) const { return kind == o.kind && tree == o.tree && key == o.key; }
 
     std::string ToString() const;
