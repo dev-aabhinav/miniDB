@@ -49,6 +49,11 @@ even after later operations reshaped those pages, and the code must stay explain
 - Without isolation (M4), two running transactions touching the same key could make a logical undo
   meaningless. Tests keep concurrent transactions on disjoint keys until M4.
 
+## Update (M9, ADR 0037)
+Records are unchanged, but transactions that only read no longer write BEGIN/COMMIT, and the log is truncated at
+quiet checkpoints, so its size is bounded by the work since the last one. The per-insert volume above remains the
+main cost of writes; smaller records are still the planned optimization.
+
 ## How I would explain this in an interview
 I log the changed byte range of each page for redo, and I make each index operation a unit for undo:
 finished operations are undone logically (remove what was inserted), unfinished ones physically from

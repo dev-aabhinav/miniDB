@@ -3,7 +3,7 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M8 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> **Status: M9 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
 > extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
 > crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
 > strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
@@ -15,7 +15,9 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 > a live stream of engine events (splits, evictions, log flushes, commits, deadlocks), views of the B+ tree,
 > buffer pool and log, and a crash lab that SIGKILLs a worker process mid-transaction and verifies the
 > recovery. M8 added the web dashboard: a query console, the B+ tree drawn live with an animated search,
-> the buffer pool and log, the crash lab, and a load test with latency percentiles. Deployment is next.
+> the buffer pool and log, the crash lab, and a load test with latency percentiles. M9 stopped read-only
+> transactions from writing to the log (reads went from ~11,000 to ~70,000 per second, p99 from ~2 ms to
+> ~0.17 ms) and made the log shrink at checkpoints (1.59 GB after setup -> 76 bytes). Deployment is next.
 > Live demo: not deployed yet.
 
 ## Features
@@ -86,8 +88,8 @@ curl -s -X POST -H "X-Visitor-Token: <token>" --data "SELECT COUNT(*) FROM order
 curl -s -N localhost:8080/api/events                             # live events, 4 messages a second
 ```
 
-Note: the first start takes about 6 s and writes a 1.59 GB write-ahead log next to an 11 MB data file,
-because the log is not truncated yet ([measured](bench/results/server_startup_2026-12-09.md)).
+Note: the first start takes about 6-7 s. The log peaks at about 385 MB while the demo tables are built and is
+truncated to a few bytes afterwards ([measured](bench/results/m9_readonly_and_truncation_2026-12-09.md)).
 
 Dashboard (with the server above running):
 
@@ -111,7 +113,16 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Design decisions: [docs/a
 ## Benchmarks
 
 All numbers below were measured on a **shared 4-vCPU cloud VM**, not a dedicated machine; raw output,
-commands and machine specs are in [`bench/results/`](bench/results/).
+commands and machine specs are in [`bench/results/`](bench/results/), indexed in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) (with what has not been measured).
+
+**The whole system** ([`m9_readonly_and_truncation_2026-12-09.md`](bench/results/m9_readonly_and_truncation_2026-12-09.md), fsync on)
+
+| Measurement | Result |
+|---|---|
+| SQL point lookups, 4 threads, through the server's engine (3 runs of 5 s) | 67,995 - 76,805 / s; p50 45-51 µs; p99 154-180 µs (before M9: 9,704 - 11,909 / s, p99 1.4-2.7 ms) |
+| Log writes per read-only SELECT | none (before M9: an fsync and two records) |
+| Log size after the first start / peak during it | 76 bytes / ~385 MB (before M9: 1.59 GB / 1.59 GB) |
 
 **Crash recovery** ([`recovery_2026-12-08.md`](bench/results/recovery_2026-12-08.md),
 [`crash_test_2026-12-08.md`](bench/results/crash_test_2026-12-08.md))
@@ -170,7 +181,7 @@ bench/    benchmark programs and saved results (bench/results/)
 server/   HTTP API server, visitors, crash-lab worker (M7)
 web/      React dashboard (M8): src/, unit tests, e2e/ end-to-end tests
 deploy/   Dockerfile, supervisor, hosting config (M10)
-docs/     ARCHITECTURE.md, API.md, ADRs, and (later) BENCHMARKS, DEPLOYMENT, RUNBOOK, SYSTEM_DESIGN
+docs/     ARCHITECTURE.md, API.md, BENCHMARKS.md, ADRs, and (later) DEPLOYMENT, RUNBOOK, SYSTEM_DESIGN
 ```
 
 ## License

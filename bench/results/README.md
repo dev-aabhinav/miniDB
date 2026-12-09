@@ -23,3 +23,11 @@ M5 results:
   found and fixed in M5 (the M3 file's runs passed, but did not hit them; see that file).
 - `tree_bytes_keys_2026-12-09.md`: B+ tree throughput after the byte-key change (single-thread cost).
 - `sql_2026-12-09.md`: the SQL planner's choices against both measured plans (and the recalibration they led to), SQL overhead.
+
+M7-M9 results:
+- `server_startup_2026-12-09.md`, `crashlab_runs_2026-12-09.md` (M7), `loadtest_2026-12-09.md` (M8).
+- `m9_readonly_and_truncation_2026-12-09.md`: before/after M9 (read-only transactions, log truncation);
+  supersedes the load test numbers and the log sizes of the two files above.
+- `crash_campaign_m9_2026-12-09.md`: every crash test repeated after M9.
+
+The index of everything, with commands: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md).

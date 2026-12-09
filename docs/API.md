@@ -246,6 +246,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 On first start the server creates the shared tables. `SIGTERM` or `SIGINT` stops it
 cleanly with a checkpoint. After `SIGKILL` or a power cut the next start runs recovery.
 
-**Startup and disk use ([measured](../bench/results/server_startup_2026-12-09.md)):** the first start
-takes 5.6-6.4 s and writes a 1.59 GB log next to an 11 MB data file, because each page change is logged
-as before and after byte ranges (ADR 0017) and the log is not truncated yet. Later starts take ~0.06 s.
+**Startup and disk use ([measured](../bench/results/m9_readonly_and_truncation_2026-12-09.md)):** the first
+start takes 6-7 s. Building the demo tables' indexes makes the log peak at about 385 MB (each page change is logged
+as before and after byte ranges, ADR 0017); checkpoints then truncate it to a few bytes (ADR 0037), and a background
+thread keeps checkpointing (every 8 MB of log). Later starts take ~0.06 s.

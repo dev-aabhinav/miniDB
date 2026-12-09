@@ -14,7 +14,7 @@ had no load-test endpoint. Owner's choice among three options: "server load test
   pool, log and lock manager, so the other views react to it).
   - `read`: `SELECT name FROM users WHERE id = <random>`.
   - `mixed`: the same plus 10% INSERTs into a private table (`v_lt_items`: invisible to visitors, recreated
-    each run), **at most 1,000 inserts per run**, because every insert grows the never-truncated log.
+    each run), **at most 1,000 inserts per run**, because every insert grows the log (truncated only at quiet checkpoints since M9).
 - Latency is timed around `Session::Execute` (parse, plan, execute, autocommit). Every 250 ms the runner
   collects each thread's latencies and records ops/s, p50 and p99 for that window; totals at the end.
 - One run at a time, 30 s cooldown.

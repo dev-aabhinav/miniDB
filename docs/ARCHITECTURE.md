@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M8 (web dashboard, load test, tree search path). Sections marked *planned* describe
+> **Version:** M9 (read-only transactions without logging, log truncation, periodic checkpoints). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -83,6 +83,7 @@ enforceable in one place.
 | API | `server/src/api.cpp` | cpp-httplib routes ([API.md](API.md)): query, tables, tree, buffer pool, WAL, metrics, SSE, crash lab; CORS and limits (ADR 0034). |
 | Crash lab | `server/src/crash_lab.cpp`, `crashlab_worker.cpp` | Runs, SIGKILLs and recovers a separate worker process, then verifies its data (ADR 0033). |
 | Seed data | `server/src/seed.cpp` | The shared tables `users`, `orders`, `products` with their indexes (deterministic). |
+| Checkpointer | `server/src/checkpointer.cpp` | Checkpoints after every 8 MB of log, so quiet checkpoints keep truncating it (M9). |
 | Load test | `server/src/load_test.cpp` | A bounded workload in the server's engine: ops/s, p50 / p99 per 250 ms window (ADR 0035). |
 | Search path | `b_plus_tree.*` (`SearchPath`) | The pages a lookup visits, for the tree view's animation. |
 | Dashboard | `web/src/` | React app: console, tree, buffer pool & log, crash lab, performance; one SSE store (ADR 0036). |
@@ -518,8 +519,11 @@ refused (`MarkDirty` throws).
 ### 6.5 Log file (`<prefix>.wal`)
 
 ```
-offset 0: file header (16 bytes): "MDBWAL01" | version | reserved
-offset 16: first record; LSN = byte offset of a record
+offset 0: file header (24 bytes, format version 2, M9):
+          "MDBWAL01" | version:u8 = 2 | reserved:7 | base_lsn:u64
+offset 24: first record, whose LSN is base_lsn; LSN x is at offset 24 + (x - base_lsn)
+          (a new log has base_lsn = 24, so LSN = offset until the first truncation)
+version 1 (before M9): 16-byte header, first record at 16, LSN = offset; still read.
 
 record header (40 bytes):
   size:u32 | crc32:u32 | lsn:u64 | prev_lsn:u64 | txn_id:u64 | type:u16 | reserved:6 bytes
@@ -535,6 +539,15 @@ payload by type:
 ```
 The CRC covers the whole record with the crc field set to 0. A record that is short, has an impossible
 size, a bad CRC, or leftover bytes ends the valid log.
+
+**Truncation (M9, ADR 0037).** A checkpoint that lists no running transaction is taken with writers held off
+and all pages flushed, so no earlier record can be needed for redo or undo. The log is then rewritten as just
+that checkpoint record: a new file (header with base_lsn = the checkpoint's LSN, then the record) is fsynced,
+renamed over `<prefix>.wal`, and the directory is fsynced. LSNs never go back, so page LSNs on disk still
+compare correctly with new records. A leftover `<prefix>.wal.tmp` (crash before the rename) is deleted at open.
+
+**Read-only transactions (M9).** A transaction's BEGIN is written just before its first real record; a
+transaction that never writes has no records, no COMMIT and no fsync.
 
 ### 6.6 Master record (`<prefix>.master`, 24 bytes)
 

@@ -32,8 +32,8 @@ Checkpoints bound that work. Recovery must also find the latest checkpoint quick
   operations shared, checkpoint exclusive). The list of running transactions is taken inside the log's
   critical section that appends the checkpoint record, so a COMMIT can never fall between taking the list
   and placing the record (which would make recovery roll back a committed transaction).
-- **The log is never truncated** in M2, so the file grows forever. Truncating everything before
-  min(checkpoint LSN, oldest running transaction's first LSN) is a planned addition.
+- **The log was never truncated** in M2-M8, so the file grew forever. **M9 (ADR 0037)** truncates it at
+  checkpoints that list no running transaction.
 - Measured recovery time is linear in the log after the checkpoint: 67.8 ms for 8.0 MB, 388.0 ms for
   71.0 MB (`bench/results/recovery_2026-12-08.md`, shared VM, warm OS cache).
 
