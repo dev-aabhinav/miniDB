@@ -86,7 +86,7 @@ std::optional<std::string> VisitorManager::Create(const std::string& client_ip, 
     std::lock_guard<std::mutex> lock(mu_);
     Clock::time_point now = Clock::now();
     auto& recent = created_by_ip_[client_ip];
-    while (!recent.empty() && now - recent.front() > std::chrono::minutes(1)) recent.pop_front();
+    while (!recent.empty() && now - recent.front() > limits_.session_rate_window) recent.pop_front();
     if (static_cast<int>(recent.size()) >= limits_.sessions_per_ip_per_minute) {
         *error = "too many new sessions from your address; try again in a minute";
         return std::nullopt;
@@ -98,7 +98,12 @@ std::optional<std::string> VisitorManager::Create(const std::string& client_ip, 
     recent.push_back(now);
 
     auto v = std::make_shared<Visitor>();
-    v->prefix = "v_" + RandomHex(4) + "_";
+    // 32 random bits are plenty, but two visitors sharing a prefix would share
+    // tables: draw again if a live visitor or any table already uses it (an
+    // expired visitor's tables may still exist while they are being dropped).
+    do {
+        v->prefix = "v_" + RandomHex(4) + "_";
+    } while (PrefixInUse(v->prefix));
     sql::SessionPolicy p;
     p.table_prefix = v->prefix;
     p.shared_tables_read_only = true;
@@ -113,6 +118,17 @@ std::optional<std::string> VisitorManager::Create(const std::string& client_ip, 
 }
 
 
+bool VisitorManager::PrefixInUse(const std::string& prefix) const {
+    for (const auto& [token, other] : by_token_) {
+        if (other->prefix == prefix) return true;
+    }
+    for (TableInfo* t : db_->Catalog()->Tables()) {
+        if (t->name.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+
+
 std::shared_ptr<Visitor> VisitorManager::Find(const std::string& token) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = by_token_.find(token);
@@ -123,6 +139,12 @@ std::shared_ptr<Visitor> VisitorManager::Find(const std::string& token) {
 std::size_t VisitorManager::Count() const {
     std::lock_guard<std::mutex> lock(mu_);
     return by_token_.size();
+}
+
+
+std::size_t VisitorManager::TrackedAddresses() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return created_by_ip_.size();
 }
 
 
@@ -148,6 +170,15 @@ void VisitorManager::Sweep() {
             }
             if (idle > limits_.txn_idle_timeout) idle_txn.push_back(it->second);
             ++it;
+        }
+        // Forget addresses with no session created in the last minute, or
+        // the map would keep one entry per address ever seen.
+        for (auto it = created_by_ip_.begin(); it != created_by_ip_.end();) {
+            if (it->second.empty() || now - it->second.back() > limits_.session_rate_window) {
+                it = created_by_ip_.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
     // Outside the manager's mutex: these take the visitor's own mutex (a

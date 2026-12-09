@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <set>
 #include <thread>
 
 #include "crash_workload.h"
@@ -263,6 +264,31 @@ TEST_F(ServerTest, IdleVisitorsAreSweptAndTheirTablesDropped) {
     for (int i = 0; i < 10; ++i) ASSERT_TRUE(vm.Create("5.6.7.8", &error).has_value());   // the limit: 10 a minute
     EXPECT_FALSE(vm.Create("5.6.7.8", &error).has_value());
     EXPECT_EQ(error, "too many new sessions from your address; try again in a minute");
+    // Visitors never share a namespace.
+    std::set<std::string> prefixes;
+    for (int i = 0; i < 50; ++i) {
+        std::string t = *vm.Create("10.0.0." + std::to_string(i), &error);
+        prefixes.insert(vm.Find(t)->prefix);
+    }
+    EXPECT_EQ(prefixes.size(), 50u);
+}
+
+
+// The per-address limiter forgets addresses once their window has passed,
+// so a long-running server does not keep one entry per address ever seen.
+TEST_F(ServerTest, RateLimiterForgetsOldAddresses) {
+    VisitorLimits limits;
+    limits.sweep_interval = std::chrono::seconds(0);
+    limits.session_rate_window = std::chrono::seconds(1);
+    VisitorManager vm(db_.get(), limits);
+    std::string error;
+    for (int i = 0; i < 20; ++i) ASSERT_TRUE(vm.Create("10.1.0." + std::to_string(i), &error).has_value());
+    EXPECT_EQ(vm.TrackedAddresses(), 20u);
+    vm.Sweep();
+    EXPECT_EQ(vm.TrackedAddresses(), 20u);   // still inside the window
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    vm.Sweep();
+    EXPECT_EQ(vm.TrackedAddresses(), 0u);
 }
 
 

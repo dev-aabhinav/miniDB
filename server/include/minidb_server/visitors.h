@@ -43,6 +43,7 @@ struct VisitorLimits {
     double requests_per_second = 10;      // token bucket refill rate
     double burst = 20;                    // token bucket capacity
     int sessions_per_ip_per_minute = 10;
+    std::chrono::seconds session_rate_window{60};   // the "minute" above (shorter in tests)
     std::chrono::seconds sweep_interval{5};   // 0: no background sweeper (tests call Sweep)
 
     // What each visitor's SQL session may do (see sql::SessionPolicy).
@@ -89,6 +90,7 @@ public:
     void Sweep();
 
     std::size_t Count() const;
+    std::size_t TrackedAddresses() const;   // addresses in the per-IP limiter (tests)
     const VisitorLimits& Limits() const { return limits_; }
 
     // True if `table_name` (internal) belongs to some visitor.
@@ -96,6 +98,7 @@ public:
 
 private:
     void DropTablesWithPrefix(const std::string& prefix);
+    bool PrefixInUse(const std::string& prefix) const;   // under mu_
     static std::string RandomHex(std::size_t bytes);
 
     Database* db_;
