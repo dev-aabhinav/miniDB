@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,19 +43,26 @@ void Out(const std::string& line) {
     std::fflush(stdout);   // the server reads lines as they come; a kill must not lose buffered ones
 }
 
-void EnsureAccounts(Database& db) {
-    if (db.Catalog()->GetTable("accounts") != nullptr) return;
+void Must(sql::Session& s, const std::string& q) {
+    sql::QueryResult r = s.Execute(q);
+    if (!r.ok) throw std::runtime_error(r.error + " (in: " + q.substr(0, 60) + ")");
+}
+
+// The server gives every run a fresh database (it deletes the lab's files
+// first), so this normally creates the accounts.
+void CreateAccounts(Database& db) {
     sql::Session s(&db);
-    s.Execute("CREATE TABLE accounts (id INTEGER NOT NULL, balance INTEGER NOT NULL)");
+    Must(s, "CREATE TABLE accounts (id INTEGER NOT NULL, balance INTEGER NOT NULL)");
     std::string rows;
     for (int i = 0; i < kAccounts; ++i) rows += (i ? ", " : "") + std::string("(") + std::to_string(i) + ", 1000)";
-    s.Execute("INSERT INTO accounts VALUES " + rows);
-    s.Execute("CREATE UNIQUE INDEX accounts_id ON accounts (id)");
+    Must(s, "INSERT INTO accounts VALUES " + rows);
+    Must(s, "CREATE UNIQUE INDEX accounts_id ON accounts (id)");
+    Out("created 20 accounts of 1000");
 }
 
 int Work(const std::string& prefix) {
     Database db(prefix);   // fsync on: a real database, killed for real
-    EnsureAccounts(db);
+    if (db.Catalog()->GetTable("accounts") == nullptr) CreateAccounts(db);
     Out("ready");
     std::atomic<std::int64_t> committed{0};
     for (int t = 0; t < 4; ++t) {

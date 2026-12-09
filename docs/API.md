@@ -153,7 +153,7 @@ Each event is `[seq, time_ms, type, a, b, detail]`, `time_ms` in milliseconds si
 ## Crash lab
 
 A real crash test (ADR 0033). A separate worker process runs bank transfers (4 sessions, 20 accounts
-of 1,000) on its own database. After a random 0.3–1.5 s it is killed with `SIGKILL`. A fresh process
+of 1,000) on its own database, created fresh for each run. After a random 0.3–1.5 s it is killed with `SIGKILL`. A fresh process
 then opens that database, which runs recovery, and checks that the total is still exactly 20,000. The
 shared tables are never touched.
 

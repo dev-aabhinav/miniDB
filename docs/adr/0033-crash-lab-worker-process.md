@@ -13,6 +13,8 @@ proxy. Owner's choice: "separate crash-lab process".
 ## Decision
 - `minidb_crashlab work <db>` is a separate program: 4 SQL sessions doing bank transfers
   (BEGIN / UPDATE / UPDATE / COMMIT) on its **own database files**, printing "committed N" as it goes.
+  Every run starts from a **fresh** lab database: the log is never truncated, so reusing it would grow
+  the lab's files with every run.
 - The server starts it with `fork` + `execv` (and `PR_SET_PDEATHSIG` so it dies with the server), lets
   it run for a random 300–1,500 ms, sends `SIGKILL`, and reaps it with `waitpid`.
 - It then runs `minidb_crashlab recover <db>` in a fresh process: opening the database runs recovery,

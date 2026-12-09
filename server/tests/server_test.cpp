@@ -336,13 +336,18 @@ TEST_F(ServerTest, CrashLabKillsRecoversAndVerifies) {
     EXPECT_TRUE(Has(body, "SIGKILL sent (killed)")) << body;
     EXPECT_TRUE(Has(body, "recovery: ")) << body;   // recovery's own log lines
     EXPECT_FALSE(Has(body, "\"committed_before_kill\":0,")) << body;
-    // Cooldown, then a second run works too (the database is reused).
+    EXPECT_TRUE(Has(body, "worker: created 20 accounts")) << body;
+    // Cooldown, then a second run works too, on a fresh database again
+    // (reusing it would grow its log with every run).
     EXPECT_EQ(Client().Post("/api/crashlab/run", {{"X-Visitor-Token", token}}, "", "text/plain")->status, 409);
     std::this_thread::sleep_for(std::chrono::milliseconds(2100));
     ASSERT_EQ(Client().Post("/api/crashlab/run", {{"X-Visitor-Token", token}}, "", "text/plain")->status, 202);
     lab_->Wait();
     EXPECT_TRUE(lab_->GetStatus().verified);
     EXPECT_EQ(lab_->GetStatus().runs_verified, 2);
+    bool fresh = false;
+    for (const std::string& line : lab_->GetStatus().log) fresh = fresh || Has(line, "worker: created 20 accounts");
+    EXPECT_TRUE(fresh);
 }
 
 }  // namespace

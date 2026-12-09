@@ -172,6 +172,12 @@ void CrashLab::RunOnce(int run) {
     try {
         // 1) Start the worker and wait until it has committed something.
         Log("run " + std::to_string(run) + ": starting a worker process (4 sessions doing bank transfers)");
+        // A fresh lab database for every run. Reusing it would let its log
+        // grow with every run (it is never truncated), and the data has no
+        // value between runs.
+        for (const char* ext : {".db", ".wal", ".master", ".master.tmp"}) {
+            std::remove((options_.db_prefix + ext).c_str());
+        }
         Child work = Spawn(options_.worker_path, "work", options_.db_prefix);
         std::int64_t committed = 0;
         bool ready = false, eof = false;
