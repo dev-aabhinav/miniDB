@@ -98,6 +98,10 @@ public:
 
     bool InTransaction() const { return txn_ != nullptr; }
 
+    // Rolls back an open BEGIN ... transaction (the server does this for a
+    // visitor who left one open too long: it holds locks). True if there was one.
+    bool RollbackOpenTransaction();
+
 private:
     QueryResult Run(const Statement& stmt);
     QueryResult RunInTransaction(const Statement& stmt);

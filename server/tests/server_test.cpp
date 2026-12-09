@@ -1,0 +1,281 @@
+// The HTTP API end to end (M7): a real server on a free local port, talked
+// to with cpp-httplib's client.
+
+#include <gtest/gtest.h>
+#include <httplib.h>
+
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+#include "crash_workload.h"
+#include "minidb/database.h"
+#include "minidb_server/api.h"
+#include "minidb_server/crash_lab.h"
+#include "minidb_server/json.h"
+#include "minidb_server/seed.h"
+#include "minidb_server/visitors.h"
+
+namespace minidb {
+namespace server {
+namespace {
+
+bool Has(const std::string& body, const std::string& part) { return body.find(part) != std::string::npos; }
+
+// The value of a "key":"value" string field in a JSON body (enough for tests).
+std::string Field(const std::string& body, const std::string& key) {
+    std::string k = "\"" + key + "\":\"";
+    std::size_t p = body.find(k);
+    if (p == std::string::npos) return "";
+    p += k.size();
+    return body.substr(p, body.find('"', p) - p);
+}
+
+
+class ServerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        prefix_ = "server_test_" + std::to_string(::getpid()) + "_" +
+                  ::testing::UnitTest::GetInstance()->current_test_info()->name();
+        crashtest::RemoveDatabaseFiles(prefix_);
+        crashtest::RemoveDatabaseFiles(prefix_ + "_lab");
+        db_ = std::make_unique<Database>(prefix_);
+        SeedSharedData(db_.get(), 300, 1000);
+        VisitorLimits limits;
+        limits.sweep_interval = std::chrono::seconds(0);   // tests call Sweep() themselves
+        limits.burst = 30;
+        visitors_ = std::make_unique<VisitorManager>(db_.get(), limits);
+        CrashLabOptions lab;
+        lab.worker_path = MINIDB_CRASHLAB_BIN;
+        lab.db_prefix = prefix_ + "_lab";
+        lab.cooldown = std::chrono::seconds(2);
+        lab_ = std::make_unique<CrashLab>(lab, db_->Events());
+        ApiOptions api;
+        api.max_event_streams = 2;
+        api.event_interval = std::chrono::milliseconds(50);
+        api_ = std::make_unique<ApiServer>(db_.get(), visitors_.get(), lab_.get(), api);
+        port_ = api_->Bind("127.0.0.1", 0);
+        ASSERT_GT(port_, 0);
+        serve_ = std::thread([this] { api_->Serve(); });
+    }
+    void TearDown() override {
+        api_->Stop();
+        serve_.join();
+        lab_.reset();
+        api_.reset();
+        visitors_.reset();
+        db_.reset();
+        crashtest::RemoveDatabaseFiles(prefix_);
+        crashtest::RemoveDatabaseFiles(prefix_ + "_lab");
+    }
+
+    httplib::Client Client() {
+        httplib::Client c("127.0.0.1", port_);
+        c.set_read_timeout(30, 0);
+        return c;
+    }
+    std::string NewToken() {
+        auto r = Client().Post("/api/session");
+        EXPECT_TRUE(r);
+        EXPECT_EQ(r->status, 201);
+        return Field(r->body, "token");
+    }
+    httplib::Result Query(const std::string& token, const std::string& sql) {
+        return Client().Post("/api/query", {{"X-Visitor-Token", token}}, sql, "text/plain");
+    }
+
+    std::string prefix_;
+    std::unique_ptr<Database> db_;
+    std::unique_ptr<VisitorManager> visitors_;
+    std::unique_ptr<CrashLab> lab_;
+    std::unique_ptr<ApiServer> api_;
+    std::thread serve_;
+    int port_ = 0;
+};
+
+
+TEST(JsonWriterTest, ProducesValidEscapedJson) {
+    JsonWriter w;
+    w.BeginObject();
+    w.Key("s"); w.String("a\"b\\c\nd\x01");
+    w.Key("bad"); w.String(std::string("x\xff" "y", 3));       // invalid UTF-8 byte
+    w.Key("ok"); w.String("\xc3\xa9");                         // valid: é
+    w.Key("n"); w.Int(-5);
+    w.Key("big"); w.Val(Value::Integer(9007199254740993LL));    // > 2^53: as a string
+    w.Key("arr"); w.BeginArray(); w.Null(); w.Bool(true); w.Val(Value::Varchar("v")); w.EndArray();
+    w.EndObject();
+    EXPECT_EQ(w.Str(), "{\"s\":\"a\\\"b\\\\c\\nd\\u0001\",\"bad\":\"x\xEF\xBF\xBDy\",\"ok\":\"\xc3\xa9\","
+                       "\"n\":-5,\"big\":\"9007199254740993\",\"arr\":[null,true,\"v\"]}");
+}
+
+
+TEST_F(ServerTest, HealthSessionsAndQueries) {
+    auto h = Client().Get("/api/health");
+    ASSERT_TRUE(h);
+    EXPECT_EQ(h->status, 200);
+    EXPECT_TRUE(Has(h->body, "\"status\":\"ok\""));
+    EXPECT_EQ(h->get_header_value("Access-Control-Allow-Origin"), "*");
+
+    std::string token = NewToken();
+    EXPECT_EQ(token.size(), 32u);
+    auto r = Query(token, "SELECT COUNT(*) FROM users");
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->status, 200);
+    EXPECT_TRUE(Has(r->body, "\"ok\":true")) << r->body;
+    EXPECT_TRUE(Has(r->body, "\"rows\":[[300]]")) << r->body;
+
+    auto bad = Query(token, "SELECT * FROM users WHERE");
+    EXPECT_TRUE(Has(bad->body, "\"ok\":false"));
+    EXPECT_TRUE(Has(bad->body, "\"line\":1,\"column\":26")) << bad->body;
+
+    EXPECT_EQ(Query("not-a-token", "SELECT 1 FROM users")->status, 401);
+    EXPECT_EQ(Query(token, "   ")->status, 400);
+    EXPECT_EQ(Client().Get("/api/nope")->status, 404);
+}
+
+
+TEST_F(ServerTest, VisitorsAreIsolatedOverHttp) {
+    std::string a = NewToken(), b = NewToken();
+    EXPECT_TRUE(Has(Query(a, "CREATE TABLE notes (id INTEGER NOT NULL, body VARCHAR(20))")->body, "\"ok\":true"));
+    EXPECT_TRUE(Has(Query(a, "INSERT INTO notes VALUES (1, 'hi')")->body, "\"ok\":true"));
+    EXPECT_TRUE(Has(Query(b, "SELECT * FROM notes")->body, "no table 'notes'"));
+    EXPECT_TRUE(Has(Query(a, "DELETE FROM users")->body, "shared and read-only"));
+    auto ta = Client().Get("/api/tables", {{"X-Visitor-Token", a}});
+    auto tb = Client().Get("/api/tables", {{"X-Visitor-Token", b}});
+    EXPECT_TRUE(Has(ta->body, "\"name\":\"notes\",\"shared\":false")) << ta->body;
+    EXPECT_FALSE(Has(tb->body, "notes"));
+    EXPECT_FALSE(Has(ta->body, "v_"));   // no internal names
+    // A transaction spans requests.
+    Query(a, "BEGIN");
+    auto in = Query(a, "INSERT INTO notes VALUES (2, 'x')");
+    EXPECT_TRUE(Has(in->body, "\"in_transaction\":true"));
+    Query(a, "ROLLBACK");
+    EXPECT_TRUE(Has(Query(a, "SELECT COUNT(*) FROM notes")->body, "\"rows\":[[1]]"));
+}
+
+
+TEST_F(ServerTest, LimitsBodySizeAndRate) {
+    std::string token = NewToken();
+    auto big = Query(token, "SELECT * FROM users WHERE name = '" + std::string(20000, 'x') + "'");
+    ASSERT_TRUE(big);
+    EXPECT_EQ(big->status, 413);
+    int limited = 0;
+    for (int i = 0; i < 60; ++i) limited += Query(token, "SELECT COUNT(*) FROM products")->status == 429;
+    EXPECT_GT(limited, 0);   // burst 30, 10 per second
+}
+
+
+TEST_F(ServerTest, IntrospectionEndpoints) {
+    std::string token = NewToken();
+    // 17-byte keys: 162 per leaf, so 300 keys are a root and 2 leaves.
+    auto tree = Client().Get("/api/tree?index=users_id&max_nodes=2");
+    ASSERT_EQ(tree->status, 200);
+    EXPECT_TRUE(Has(tree->body, "\"kind\":\"internal\"") || Has(tree->body, "\"kind\":\"leaf\""));
+    EXPECT_TRUE(Has(tree->body, "\"truncated\":true"));   // 3 nodes, at most 2 shown
+    EXPECT_EQ(Client().Get("/api/tree?index=nope")->status, 404);
+    Query(token, "CREATE TABLE mine (k INTEGER)");
+    Query(token, "CREATE INDEX mine_k ON mine (k)");
+    Query(token, "INSERT INTO mine VALUES (7)");
+    EXPECT_EQ(Client().Get("/api/tree?index=mine_k")->status, 404);   // not without the token
+    auto own = Client().Get("/api/tree?index=mine_k", {{"X-Visitor-Token", token}});
+    EXPECT_EQ(own->status, 200);
+    EXPECT_TRUE(Has(own->body, "\"keys\":[\"7\"]")) << own->body;
+
+    auto pool = Client().Get("/api/bufferpool");
+    EXPECT_TRUE(Has(pool->body, "\"frames_total\":1024"));
+    EXPECT_TRUE(Has(pool->body, "\"leaf\"") || Has(pool->body, "\"heap\""));
+    auto wal = Client().Get("/api/wal?limit=5");
+    EXPECT_TRUE(Has(wal->body, "\"records\":[{")) << wal->body;
+    auto m = Client().Get("/api/metrics");
+    EXPECT_TRUE(Has(m->body, "\"pool\":{\"frames\":1024"));
+    EXPECT_TRUE(Has(m->body, "\"commit\":"));
+}
+
+
+TEST_F(ServerTest, EventStreamDeliversBatchesAndReleasesItsSlot) {
+    std::string token = NewToken();
+    std::atomic<bool> got_commit{false};
+    std::string received;
+    std::thread viewer([&] {
+        httplib::Client c("127.0.0.1", port_);
+        c.Get("/api/events", [&](const char* data, std::size_t len) {
+            received.append(data, len);
+            if (Has(received, "\"commit\"")) got_commit = true;
+            return !got_commit;   // false = disconnect
+        });
+    });
+    // Make something happen while the viewer watches.
+    for (int i = 0; i < 20 && !got_commit; ++i) {
+        Query(token, "SELECT COUNT(*) FROM orders");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    viewer.join();
+    EXPECT_TRUE(got_commit.load());
+    EXPECT_TRUE(Has(received, "event: tick"));
+    EXPECT_TRUE(Has(received, "\"metrics\":"));
+    // The stream slot is given back after the viewer disconnected.
+    for (int i = 0; i < 50 && api_->OpenEventStreams() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_EQ(api_->OpenEventStreams(), 0);
+}
+
+
+TEST_F(ServerTest, IdleVisitorsAreSweptAndTheirTablesDropped) {
+    VisitorLimits limits;
+    limits.sweep_interval = std::chrono::seconds(0);
+    limits.idle_timeout = std::chrono::seconds(1);
+    limits.txn_idle_timeout = std::chrono::seconds(1);
+    VisitorManager vm(db_.get(), limits);
+    std::string error;
+    std::string token = *vm.Create("1.2.3.4", &error);
+    std::shared_ptr<Visitor> v = vm.Find(token);
+    ASSERT_TRUE(v->session->Execute("CREATE TABLE tmp (x INTEGER)").ok);
+    ASSERT_TRUE(v->session->Execute("BEGIN").ok);
+    std::string prefix = v->prefix;
+    v.reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    vm.Sweep();
+    EXPECT_EQ(vm.Find(token), nullptr);
+    EXPECT_EQ(db_->Catalog()->GetTable(prefix + "tmp"), nullptr);
+    // Per-address session limit.
+    for (int i = 0; i < 10; ++i) ASSERT_TRUE(vm.Create("5.6.7.8", &error).has_value());   // the limit: 10 a minute
+    EXPECT_FALSE(vm.Create("5.6.7.8", &error).has_value());
+    EXPECT_EQ(error, "too many new sessions from your address; try again in a minute");
+}
+
+
+// A real crash: the worker process is SIGKILLed, a fresh process recovers
+// the lab database and verifies it.
+TEST_F(ServerTest, CrashLabKillsRecoversAndVerifies) {
+    std::string token = NewToken();
+    auto start = Client().Post("/api/crashlab/run", {{"X-Visitor-Token", token}}, "", "text/plain");
+    ASSERT_EQ(start->status, 202) << start->body;
+    auto again = Client().Post("/api/crashlab/run", {{"X-Visitor-Token", token}}, "", "text/plain");
+    EXPECT_EQ(again->status, 409);   // one at a time
+    std::string body;
+    for (int i = 0; i < 600; ++i) {
+        body = Client().Get("/api/crashlab")->body;
+        if (Has(body, "\"phase\":\"done\"") || Has(body, "\"phase\":\"failed\"")) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_TRUE(Has(body, "\"phase\":\"done\"")) << body;
+    EXPECT_TRUE(Has(body, "\"verified\":true")) << body;
+    EXPECT_TRUE(Has(body, "\"total\":20000")) << body;
+    EXPECT_TRUE(Has(body, "SIGKILL sent (killed)")) << body;
+    EXPECT_TRUE(Has(body, "recovery: ")) << body;   // recovery's own log lines
+    EXPECT_FALSE(Has(body, "\"committed_before_kill\":0,")) << body;
+    // Cooldown, then a second run works too (the database is reused).
+    EXPECT_EQ(Client().Post("/api/crashlab/run", {{"X-Visitor-Token", token}}, "", "text/plain")->status, 409);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    ASSERT_EQ(Client().Post("/api/crashlab/run", {{"X-Visitor-Token", token}}, "", "text/plain")->status, 202);
+    lab_->Wait();
+    EXPECT_TRUE(lab_->GetStatus().verified);
+    EXPECT_EQ(lab_->GetStatus().runs_verified, 2);
+}
+
+}  // namespace
+}  // namespace server
+}  // namespace minidb

@@ -129,6 +129,15 @@ Session::~Session() {
 }
 
 
+bool Session::RollbackOpenTransaction() {
+    if (txn_ == nullptr) return false;
+    Transaction* t = txn_;
+    txn_ = nullptr;
+    db_->Abort(t);
+    return true;
+}
+
+
 QueryResult Session::Execute(std::string_view sql) {
     auto start = Clock::now();
     QueryResult r;

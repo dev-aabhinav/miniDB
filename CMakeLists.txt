@@ -3,7 +3,7 @@
 # Layout:
 #   engine/  storage engine library (pages, buffer pool, indexes) + its tests
 #   bench/   benchmark programs (never part of the library)
-#   server/  HTTP API (added in M7)
+#   server/  HTTP API server, visitor sessions, live events, crash lab (M7)
 #
 # Typical use:
 #   cmake -B build -G Ninja && cmake --build build && ctest --test-dir build
@@ -91,4 +91,10 @@ add_subdirectory(engine)
 
 if(MINIDB_BUILD_BENCH)
     add_subdirectory(bench)
+endif()
+
+# HTTP API server (M7): needs cpp-httplib, fetched at configure time.
+option(MINIDB_BUILD_SERVER "Build the HTTP API server" ON)
+if(MINIDB_BUILD_SERVER)
+    add_subdirectory(server)
 endif()
