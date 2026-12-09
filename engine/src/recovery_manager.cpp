@@ -152,7 +152,9 @@ RecoveryStats RecoveryManager::Recover(lsn_t checkpoint_lsn) {
             }
         } else {
             // A master record that points at nothing valid: fall back to a full
-            // scan. Always safe, because the head of the log is never deleted.
+            // scan from the log's first record. Always safe: the log's head is
+            // only ever cut at a checkpoint where nothing before it was needed
+            // (M9), and that checkpoint is then the first record.
             AddLine(&stats, "analysis: master record points to LSN " + std::to_string(checkpoint_lsn) +
                                 " but no checkpoint is there; scanning the whole log");
         }
@@ -172,6 +174,13 @@ RecoveryStats RecoveryManager::Recover(lsn_t checkpoint_lsn) {
         }
         if (record->type == LogRecordType::kCommit || record->type == LogRecordType::kAbort) {
             active.erase(record->txn_id);
+        }
+        // Transaction ids must never be reused (tombstones on pages carry them).
+        // After a truncation the log may hold no record of the highest id ever
+        // used, but every checkpoint record carries the next id.
+        if (record->type == LogRecordType::kCheckpoint && record->next_txn_id > 0 &&
+            record->next_txn_id - 1 > max_txn_id) {
+            max_txn_id = record->next_txn_id - 1;
         }
         lsn += record->size;
     }

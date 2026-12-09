@@ -15,23 +15,29 @@ Transaction* TransactionManager::Begin(IsolationLevel isolation) {
         raw = txn.get();
         active_[raw->id] = std::move(txn);
     }
-
-    LogRecord record;
-    record.type = LogRecordType::kBegin;
-    log_->Append(record, raw);
+    // No BEGIN record yet (M9): the log manager writes it just before the
+    // transaction's first real record. A transaction that never writes (a
+    // SELECT) leaves no trace in the log at all.
     return raw;
 }
 
 
 void TransactionManager::Commit(Transaction* txn) {
-    LogRecord record;
-    record.type = LogRecordType::kCommit;
-    lsn_t lsn = log_->Append(record, txn);
+    // A read-only transaction wrote no log records: there is nothing to make
+    // durable and nothing recovery could redo or undo, so no COMMIT record
+    // and no fsync (before M9 every SELECT paid one). Its locks are released
+    // like any other's. Whatever it read was committed durably: strict 2PL
+    // keeps a writer's X locks until AFTER its commit fsync.
+    if (txn->prev_lsn.load() != kInvalidLsn) {
+        LogRecord record;
+        record.type = LogRecordType::kCommit;
+        lsn_t lsn = log_->Append(record, txn);
 
-    // The commit point. Before this fsync returns, a crash rolls the
-    // transaction back; after it, a crash must preserve it. The data pages
-    // themselves can be written much later (no-force): redo will repeat them.
-    log_->FlushUntil(lsn);
+        // The commit point. Before this fsync returns, a crash rolls the
+        // transaction back; after it, a crash must preserve it. The data pages
+        // themselves can be written much later (no-force): redo will repeat them.
+        log_->FlushUntil(lsn);
+    }
 
     if (locks_ != nullptr) {
         locks_->ReleaseAll(txn);
@@ -58,9 +64,13 @@ void TransactionManager::Abort(Transaction* txn) {
 
 
 void TransactionManager::FinishRollback(Transaction* txn) {
-    LogRecord record;
-    record.type = LogRecordType::kAbort;
-    log_->Append(record, txn);
+    // Nothing in the log (read-only, or failed before its first write): no
+    // ABORT record needed either.
+    if (txn->prev_lsn.load() != kInvalidLsn) {
+        LogRecord record;
+        record.type = LogRecordType::kAbort;
+        log_->Append(record, txn);
+    }
     // Not forced: if this ABORT is lost in a crash, recovery simply sees an
     // unfinished rollback and completes it (the CLRs make that cheap).
 
@@ -78,7 +88,12 @@ std::vector<std::pair<txn_id_t, lsn_t>> TransactionManager::ActiveTransactions()
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<std::pair<txn_id_t, lsn_t>> out;
     for (const auto& [id, txn] : active_) {
-        if (!txn->end_logged.load()) {   // COMMIT/ABORT already in the log: not running
+        // Not listed: transactions whose COMMIT/ABORT is already in the log,
+        // and transactions with no records at all (read-only so far: there is
+        // nothing of theirs to undo). Their first record, if any, comes after
+        // the checkpoint record, because both are appended under the log's
+        // mutex and the list is taken inside it.
+        if (!txn->end_logged.load() && txn->prev_lsn.load() != kInvalidLsn) {
             out.emplace_back(id, txn->prev_lsn.load());
         }
     }

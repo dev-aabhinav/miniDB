@@ -312,11 +312,8 @@ TEST_F(RecoveryTest, LogFoundAtOpenIsMadeDurableBeforeRecoveryUsesIt) {
     // Child B: a tiny pool, so redo evicts pages built from those records.
     // Killed at its first log append, i.e. when undo starts (redo appends
     // nothing), before undo's own page writes could force a log flush.
-    std::uint64_t wal_size_before_b = 0;
-    {
-        std::ifstream wal(prefix_ + ".wal", std::ios::binary | std::ios::ate);
-        wal_size_before_b = static_cast<std::uint64_t>(wal.tellg());
-    }
+    // LSNs, not file offsets (the log may have been truncated at open, M9).
+    std::uint64_t wal_size_before_b = LogManager::EndLsnOf(prefix_ + ".wal");
     ASSERT_GT(wal_size_before_b, durable->load()) << "child A must leave unsynced log bytes";
     DatabaseOptions ob = Options(16);
     ob.durable_observer = o.durable_observer;
@@ -325,7 +322,8 @@ TEST_F(RecoveryTest, LogFoundAtOpenIsMadeDurableBeforeRecoveryUsesIt) {
     };
     ASSERT_TRUE(RunInChildAndCrash(prefix_, ob, [](Database&) {}));
 
-    ASSERT_EQ(::truncate((prefix_ + ".wal").c_str(), static_cast<off_t>(durable->load())), 0);
+    ASSERT_EQ(::truncate((prefix_ + ".wal").c_str(),
+                         static_cast<off_t>(LogManager::FileOffsetOf(prefix_ + ".wal", durable->load()))), 0);
     ::munmap(durable, sizeof(std::atomic<std::uint64_t>));
     Database db(prefix_, Options());
     BPlusTree tree(db.Bpm(), header_);

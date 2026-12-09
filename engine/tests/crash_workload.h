@@ -24,6 +24,8 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <sys/stat.h>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -148,6 +150,31 @@ inline void CopyDatabaseFiles(const std::string& from, const std::string& to) {
     for (const char* ext : {".db", ".wal", ".master"}) {
         CopyFile(from + ext, to + ext);
     }
+}
+
+// Simulated power loss on a log file (crash tests). Bytes before `durable`
+// (an LSN) were fsynced and survive; of the bytes after it, a power cut may
+// keep any prefix: the file is cut at a random LSN in [durable, end]. A cut
+// inside a record leaves a torn tail for recovery to find. Works in LSNs and
+// converts to a file offset only for the cut, because since M9 a truncated
+// log no longer has LSN = offset. Returns the LSN cut at; throws if the
+// durable end is past the file's end (that would mean the log lost durable
+// bytes, or the caller mixed up LSNs and offsets).
+inline std::uint64_t SimulatePowerLoss(const std::string& wal, std::uint64_t durable, std::mt19937_64& rng) {
+    std::uint64_t end = LogManager::EndLsnOf(wal);
+    if (durable > end) {
+        struct stat st {};
+        ::stat(wal.c_str(), &st);
+        throw std::runtime_error("durable end " + std::to_string(durable) + " is past the log's end " +
+                                 std::to_string(end) + " (file size " + std::to_string(st.st_size) +
+                                 ", base " + std::to_string(end - static_cast<std::uint64_t>(st.st_size) +
+                                                            LogManager::kLogFileHeaderSize) + ")");
+    }
+    std::uint64_t cut = std::uniform_int_distribution<std::uint64_t>(durable, end)(rng);
+    if (::truncate(wal.c_str(), static_cast<off_t>(LogManager::FileOffsetOf(wal, cut))) != 0) {
+        throw std::runtime_error("truncate " + wal + " failed");
+    }
+    return cut;
 }
 
 // Opens the database in a child process, runs fn(db), then kills the child
@@ -312,10 +339,9 @@ inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOp
                                                        PROT_READ | PROT_WRITE,
                                                        MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     new (shared) SharedProgress{};
-    {
-        std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
-        shared->durable_end.store(static_cast<std::uint64_t>(wal.tellg()));
-    }
+    // An LSN, not a file offset: since M9 the log can be truncated, and LSN x
+    // then sits at file offset header + (x - base).
+    shared->durable_end.store(LogManager::EndLsnOf(prefix + ".wal"));
 
     std::mt19937_64 rng(opt.seed);
     std::uniform_int_distribution<int> delay_us(0, opt.max_delay_us);
@@ -370,16 +396,11 @@ inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOp
             // after it (written to the OS but not synced), a power cut may keep
             // any prefix: cut the file at a random point in between. A cut
             // inside a record leaves a torn tail for recovery to detect.
-            std::uint64_t durable = shared->durable_end.load();
-            std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
-            std::uint64_t size = static_cast<std::uint64_t>(wal.tellg());
-            wal.close();
-            std::uint64_t cut = durable;
-            if (size > durable) {
-                cut = std::uniform_int_distribution<std::uint64_t>(durable, size)(rng);
-            }
-            if (::truncate((prefix + ".wal").c_str(), static_cast<off_t>(cut)) != 0) {
-                result.error = "truncate failed";
+            std::uint64_t cut = 0;
+            try {
+                cut = SimulatePowerLoss(prefix + ".wal", shared->durable_end.load(), rng);
+            } catch (const std::exception& e) {
+                result.error = e.what();
                 break;
             }
             // After a real power failure, whatever survived IS on the disk: a

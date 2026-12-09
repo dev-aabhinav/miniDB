@@ -27,9 +27,14 @@ struct DatabaseOptions {
     // Locks()->RunDeadlockDetection() themselves).
     std::chrono::milliseconds deadlock_detection_interval{20};
 
+    // Truncate the log at checkpoints where no transaction is running (M9).
+    // Off only for tests and benchmarks that inspect the whole history.
+    bool truncate_log = true;
+
     // Tests only (installed before recovery runs, so they see recovery too).
     std::function<void(lsn_t)> durable_observer;
     LogManager::AppendObserver append_observer;
+    std::function<void(int)> restart_observer;   // steps of a log truncation
 };
 
 
@@ -91,6 +96,7 @@ public:
 private:
     std::string prefix_;
     EventLog events_;   // first: every component below may point to it
+    bool truncate_log_ = true;
 
     // Declaration order = construction order; destruction runs in REVERSE.
     // The buffer pool must be destroyed (it flushes dirty pages, which needs

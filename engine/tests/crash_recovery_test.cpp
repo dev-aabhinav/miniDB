@@ -191,8 +191,7 @@ void RunBankCrashLoop(const std::string& prefix, int iterations, bool power_loss
                                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     new (shared) BankShared{};
     {
-        std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
-        shared->durable_end.store(static_cast<std::uint64_t>(wal.tellg()));
+        shared->durable_end.store(LogManager::EndLsnOf(prefix + ".wal"));   // an LSN (see SimulatePowerLoss)
     }
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<int> delay_us(0, KillWindowUs());
@@ -256,12 +255,7 @@ void RunBankCrashLoop(const std::string& prefix, int iterations, bool power_loss
             << "iteration " << it << ": child died some other way (status " << status << ")";
 
         if (power_loss) {
-            std::uint64_t durable = shared->durable_end.load();
-            std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
-            std::uint64_t size = static_cast<std::uint64_t>(wal.tellg());
-            wal.close();
-            std::uint64_t cut = size > durable ? std::uniform_int_distribution<std::uint64_t>(durable, size)(rng) : durable;
-            ASSERT_EQ(::truncate((prefix + ".wal").c_str(), static_cast<off_t>(cut)), 0);
+            std::uint64_t cut = SimulatePowerLoss(prefix + ".wal", shared->durable_end.load(), rng);
             shared->durable_end.store(cut);   // what survived a power failure is on disk (see crash_workload.h)
         }
 
@@ -346,8 +340,7 @@ void RunTableCrashLoop(const std::string& prefix, int iterations, bool power_los
                                                     MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     new (shared) TableShared{};
     {
-        std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
-        shared->durable_end.store(static_cast<std::uint64_t>(wal.tellg()));
+        shared->durable_end.store(LogManager::EndLsnOf(prefix + ".wal"));   // an LSN (see SimulatePowerLoss)
     }
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<int> delay_us(0, KillWindowUs());
@@ -440,12 +433,7 @@ void RunTableCrashLoop(const std::string& prefix, int iterations, bool power_los
             << "; SIGABRT = a duplicate id was accepted or an exception escaped)";
 
         if (power_loss) {
-            std::uint64_t durable = shared->durable_end.load();
-            std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
-            std::uint64_t size = static_cast<std::uint64_t>(wal.tellg());
-            wal.close();
-            std::uint64_t cut = size > durable ? std::uniform_int_distribution<std::uint64_t>(durable, size)(rng) : durable;
-            ASSERT_EQ(::truncate((prefix + ".wal").c_str(), static_cast<off_t>(cut)), 0);
+            std::uint64_t cut = SimulatePowerLoss(prefix + ".wal", shared->durable_end.load(), rng);
             shared->durable_end.store(cut);   // what survived a power failure is on disk (see crash_workload.h)
         }
 

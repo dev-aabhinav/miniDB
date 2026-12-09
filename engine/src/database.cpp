@@ -92,6 +92,8 @@ Database::Database(const std::string& prefix, DatabaseOptions options) : prefix_
     log_->SetFsyncEnabled(options.fsync);
     if (options.durable_observer) log_->SetDurableObserver(options.durable_observer);
     if (options.append_observer) log_->SetAppendObserver(options.append_observer);
+    if (options.restart_observer) log_->SetRestartObserver(options.restart_observer);
+    truncate_log_ = options.truncate_log;
 
     bpm_ = std::make_unique<BufferPoolManager>(options.pool_frames, disk_.get(), options.policy, log_.get());
     // Recovery runs single-threaded and needs no locks: it uses a transaction
@@ -149,15 +151,28 @@ lsn_t Database::Checkpoint() {
     //    records are still needed for UNDO) and the next transaction id.
     //    The list is taken INSIDE the log's critical section, so no COMMIT
     //    can slip in between taking the list and placing the record.
-    lsn_t lsn = log_->AppendCheckpoint([this](LogRecord& record) {
+    bool quiet = false;
+    lsn_t lsn = log_->AppendCheckpoint([this, &quiet](LogRecord& record) {
         record.active_txns = txns_->ActiveTransactions();
         record.next_txn_id = txns_->NextTxnId();
+        quiet = record.active_txns.empty();
     });
     log_->FlushUntil(lsn);
 
     // 4. Only now, with the checkpoint record durable, publish it.
     WriteMasterRecord(prefix_ + ".master", lsn);
     events_.Publish(EventType::kCheckpoint, static_cast<std::int64_t>(lsn));
+
+    // 5. Truncate the log (M9) if nothing before the checkpoint can ever be
+    //    needed: no transaction with records in the log is running (nothing to
+    //    undo), every page change so far is on disk (nothing to redo), and
+    //    writers are still held off by the checkpoint latch, so no record can
+    //    follow the checkpoint record yet. The master record already points at
+    //    the checkpoint, which is the first record of the new log: a crash
+    //    before or after the switch finds a valid log either way.
+    if (quiet && truncate_log_) {
+        log_->RestartAt(lsn);
+    }
     return lsn;
 }
 

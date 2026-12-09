@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -17,12 +19,17 @@ namespace minidb {
 
 // The write-ahead log: an append-only file of log records.
 //
-//   [16-byte file header][record][record][record] ...
-//    ^ offset 0           ^ LSN 16 (first record)
+//   [24-byte file header: magic, version 2, base LSN][record][record] ...
+//    ^ offset 0                                       ^ LSN = base LSN
 //
-// LSN = byte offset of the record in the file, so LSNs grow with every
-// append and "flush up to LSN x" simply means "make the file durable up to
-// at least x".
+// LSNs grow with every append, forever: LSN x is at file offset
+// 24 + (x - base). In a new log base = 24, so LSN = file offset. M9 added
+// truncation: at a checkpoint taken while no transaction has anything in the
+// log, every earlier record is useless (all pages are on disk, nothing to
+// undo), so the log is rewritten to start at that checkpoint record (base =
+// its LSN) and the file shrinks; LSNs keep growing, so page LSNs already on
+// disk still compare correctly with new records. Logs of format version 1
+// (16-byte header, no base, before M9) are read as base = 16.
 //
 // Appends go into an in-memory buffer (cheap). The buffer reaches the file:
 //   - when it is full (write only, no fsync),
@@ -79,7 +86,18 @@ public:
     // Shrinks the file and continues appending at `end`.
     void TruncateTo(lsn_t end);
 
-    lsn_t FirstLsn() const { return kLogFileHeaderSize; }
+    // Truncation (M9). The caller guarantees that NO record before
+    // `checkpoint_lsn` will ever be needed again (Database::Checkpoint calls
+    // it only when the checkpoint lists no running transaction, with all
+    // pages flushed and writers held off), and that the checkpoint record is
+    // the last record in the log. Rewrites the log as just that record:
+    // a new file is written and fsynced, then renamed over the old one (an
+    // atomic replace), then the directory is fsynced. A crash at any moment
+    // leaves either the old log or the new one, both valid. Returns the bytes
+    // removed (0 if the checkpoint is not the last record: nothing is done).
+    std::uint64_t RestartAt(lsn_t checkpoint_lsn);
+
+    lsn_t FirstLsn() const { return base_lsn_.load(); }
     lsn_t NextLsn() const { return next_lsn_.load(); }
     lsn_t DurableEnd() const { return durable_end_.load(); }
 
@@ -116,7 +134,20 @@ public:
     std::uint64_t NumFsyncs() const { return num_fsyncs_.load(); }
     std::uint64_t BytesAppended() const { return bytes_appended_.load(); }
 
-    static constexpr std::size_t kLogFileHeaderSize = 16;
+    // Tests only: called at each step of RestartAt (1 = new file written and
+    // fsynced, 2 = renamed over the old log), so crash tests can kill the
+    // process exactly there.
+    void SetRestartObserver(std::function<void(int)> observer) { restart_observer_ = std::move(observer); }
+
+    // Tests that cut the log file by hand (simulated power loss) need to map
+    // between LSNs and file offsets of a log on disk. Read from its header.
+    static std::uint64_t FileOffsetOf(const std::string& path, lsn_t lsn);
+    static lsn_t EndLsnOf(const std::string& path);   // LSN just past the file's last byte
+
+    std::uint64_t Truncations() const { return truncations_.load(); }
+
+    static constexpr std::size_t kLogFileHeaderSize = 24;     // format version 2
+    static constexpr std::size_t kLogFileHeaderSizeV1 = 16;   // before M9
     static constexpr std::size_t kBufferSize = 1 << 20;   // 1 MiB, far above kMaxLogRecordSize
 
 private:
@@ -125,9 +156,15 @@ private:
     void WriteBuffer();   // buffer -> file, no fsync
     void Sync();
     void FlushAllLocked();
+    // File offset of `lsn` in the open log.
+    off_t Offset(lsn_t lsn) const { return static_cast<off_t>(header_size_ + (lsn - base_lsn_.load())); }
 
     std::string path_;
     int fd_ = -1;
+    std::size_t header_size_ = kLogFileHeaderSize;
+    std::atomic<lsn_t> base_lsn_{kLogFileHeaderSize};   // LSN of the first byte after the header
+    std::function<void(int)> restart_observer_;
+    std::atomic<std::uint64_t> truncations_{0};
 
     mutable std::mutex mu_;   // mutable: const readers (RecentLsns) lock it too
 

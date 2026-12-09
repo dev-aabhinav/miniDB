@@ -66,6 +66,7 @@ if(MINIDB_BUILD_TESTS)
         tests/sql_differential_test.cpp
         tests/events_test.cpp
         tests/sql_policy_test.cpp
+        tests/txn_logging_test.cpp
     )
     # The concurrency tests start threads.
     target_link_libraries(unit_tests PRIVATE Threads::Threads)
