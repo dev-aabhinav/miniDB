@@ -4,13 +4,17 @@
 // find their rows), using table statistics and a small cost model.
 //
 // Cost units: reading one heap page sequentially = 1.0.
-//   full scan        = pages + rows * 0.01            (CPU per row)
-//   index range scan = 3 + matching rows * 0.08       (descend the tree, then one
-//                                                       random heap fetch per row)
-// 0.08 is calibrated on the M5 table benchmark, where the index scan and the
-// full scan of 100,000 rows (1,499 pages) took the same time at ~30% of the
-// rows: 0.3 * 100,000 * 0.08 = 2,400 ~ 1,499 + 100,000 * 0.01. So, as
-// measured, an index wins for narrow ranges and loses for wide ones.
+//   full scan        = pages + rows * 0.01              (CPU per row)
+//   index range scan = 3 + fetched rows * (0.17 + 0.01) (descend the tree, then one
+//                                                         random heap fetch + CPU per row)
+// 0.17 is calibrated on bench_sql, which times the two storage primitives
+// the executors use (IndexScanEach, ScanEach) on 100,000 rows in 1,247
+// pages: the full scan took ~10.7 ms (2,247 units, so 1 unit ~ 4.8 us) and
+// an index scan ~0.88 us per row (0.18 units). Crossover: ~12% of the rows.
+// (A first calibration, 0.08, came from the M5 table benchmark, whose full
+// scan copied every row into a vector and so looked 2.5x slower than the
+// executors' streaming scan; bench_sql caught the planner choosing the index
+// at 20% of the rows where the full scan was 1.7x faster.)
 //
 // Decisions:
 //   - access path per table: full scan, or an index whose leading columns
@@ -56,7 +60,7 @@ public:
     static constexpr double kSeqPageCost = 1.0;
     static constexpr double kCpuRowCost = 0.01;
     static constexpr double kIndexDescentCost = 3.0;
-    static constexpr double kIndexRowCost = 0.08;
+    static constexpr double kIndexRowCost = 0.17;
 
 private:
     struct Access;      // a candidate access path (planner.cpp)

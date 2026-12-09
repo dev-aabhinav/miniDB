@@ -19,6 +19,12 @@ Write a lexer and a recursive-descent parser by hand: one function per grammar r
 | ANTLR | Needs a Java tool at build time and a C++ runtime library; heavy for a ~10-rule grammar. |
 | Reuse a library (e.g. the SQLite or Postgres parser) | Would parse far more SQL than we can execute, and the point is to understand parsing. |
 
+## Outcome (M6)
+Implemented in `engine/src/sql/lexer.cpp` and `parser.cpp`. The scope grew at the start of M6 (my
+decision when asked): joins of two tables, ORDER BY, LIMIT, COUNT(*), UPDATE, OR / NOT / IS NULL /
+<= / >= / !=, arithmetic, BEGIN / COMMIT / ROLLBACK, ANALYZE and EXPLAIN ANALYZE. The grammar is still
+about twenty small functions; errors read "expected ')', found end of input at line 1, column 27".
+
 ## Consequences and trade-offs
 - Every line of the parser is readable C++; easy to give precise errors ("expected ')' at column 31").
 - Adding much more grammar (joins, subqueries) would make hand-written code grow; acceptable for the scope.

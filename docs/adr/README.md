@@ -30,5 +30,8 @@
 | [0026](0026-table-heap-slotted-pages-and-tombstones.md) | Table heap: slotted pages, tombstones, undo by RID | Accepted |
 | [0027](0027-catalog-in-system-tables.md) | Catalog in system tables; DDL in its own transaction | Accepted |
 | [0028](0028-table-locking-and-unique-keys.md) | Table locking and unique-key locks | Accepted |
+| [0029](0029-cost-based-planner.md) | A small cost-based planner with table statistics | Accepted |
+| [0030](0030-volcano-executors-and-dml.md) | Volcano executors; DML finds rows first, then changes them under locks | Accepted |
+| [0031](0031-sql-sessions-and-transactions.md) | SQL sessions: autocommit, explicit transactions, errors roll back | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.

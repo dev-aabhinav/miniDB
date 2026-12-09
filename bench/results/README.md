@@ -22,3 +22,4 @@ M5 results:
 - `crash_test_threads_m5_2026-12-09.md`: the 4-thread crash runs repeated after two recovery bugs were
   found and fixed in M5 (the M3 file's runs passed, but did not hit them; see that file).
 - `tree_bytes_keys_2026-12-09.md`: B+ tree throughput after the byte-key change (single-thread cost).
+- `sql_2026-12-09.md`: the SQL planner's choices against both measured plans (and the recalibration they led to), SQL overhead.
