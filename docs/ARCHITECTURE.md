@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M2 (write-ahead log and crash recovery). Sections marked *planned* describe
+> **Version:** M3 (concurrency: latches, latch crabbing, thread-safe managers). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -57,6 +57,8 @@ enforceable in one place.
 | Transactions | `transaction.h`, `transaction_manager.*` | Begin (BEGIN record), Commit (COMMIT record + fsync = the commit point), Abort (undo newest-first, then ABORT). No locks yet (M4). |
 | Recovery | `recovery_manager.*` | Analysis (valid log end, losers), redo (repeat history with page LSNs), undo (all losers newest-first, CLRs). `UndoRecord` is shared with runtime rollback. |
 | Database | `database.*` | Opens `<prefix>.db/.wal/.master`, runs recovery, takes sharp checkpoints (also after recovery and on close). |
+| Page latches | `page.h`, `page_guard.*` | `std::shared_mutex` per frame; guards in read, write or unlatched mode; `TryFetchPageRead` for scans. |
+| Concurrent B+ tree | `b_plus_tree.*` | Read crabbing; optimistic writes with pessimistic fallback; OP_END logged before latches are released. |
 
 ## 4. Data flow: life of an index operation
 
@@ -243,15 +245,59 @@ sequenceDiagram
 
 ## 5. Threading model
 
-**Today:** single-threaded. The buffer pool, replacers, indexes, log manager and transaction manager
-have no locks. Several transactions may be open at once, but they are not isolated (M4).
+**Analogy.** Several librarians work at once. The desk clerk (buffer pool mutex) hands out boxes one
+request at a time. Each box has a sign-out sheet (page latch): many may read it together, only one may
+write in it, and nobody reads while someone writes. To reach a shelf, a librarian holds a signpost card
+until they hold the next one (crabbing).
 
-**Planned (M3):** one mutex protecting the buffer pool's page table and replacer; a
-reader-writer latch (`std::shared_mutex`) per page for its contents; B+ tree latch crabbing
-(take the child's latch, release the parent's once the child is "safe"). Constraint from M2: a writer
-keeps the write latch on every page it modified until its operation finishes, so that physical undo of
-an unfinished operation can never overwrite another operation's change (ADR 0017). **Latches** protect
-in-memory structures for microseconds; **locks** (M4) protect rows for a whole transaction.
+### 5.1 What protects what
+| Lock | Type | Protects | Held for |
+|---|---|---|---|
+| Checkpoint latch (`BufferPoolManager::CheckpointLatch`) | `shared_mutex` | the "no operation half-done" state a sharp checkpoint needs | shared by each index write operation; exclusive by `Database::Checkpoint` |
+| Hash directory latch | `shared_mutex` (in memory) | global depth, directory pages | shared for Find/Insert/Remove; exclusive for split/doubling |
+| Page latch (one per frame) | `shared_mutex` | the page's 4 KB of bytes | shared to read, exclusive to write; held page by page (crabbing) |
+| Buffer pool mutex | `mutex` | page table, free list, replacer, pin counts, dirty flags | each `FetchPage`/`UnpinPage` call, including disk I/O on a miss |
+| Log mutex | `mutex` | log buffer, LSN assignment, file writes and fsync | each append / flush / read |
+| Transaction manager mutex | `mutex` | table of running transactions, next id | each begin / commit / abort bookkeeping |
+
+**Lock hierarchy** (always acquired in this order, never the reverse, so no cycle is possible):
+checkpoint latch -> hash directory latch -> page latches (tree order: parent before child) ->
+buffer pool mutex -> log mutex. Rules: pin, then latch; unlatch, then unpin; never wait for a page latch
+while holding the pool mutex.
+
+### 5.2 B+ tree latch crabbing (ADR 0022)
+
+```mermaid
+sequenceDiagram
+    participant W as Insert(key) [optimistic]
+    participant H as header page
+    participant R as root
+    participant P as parent
+    participant L as leaf
+    W->>H: read latch
+    W->>R: read latch
+    W->>H: release
+    W->>P: read latch
+    W->>R: release
+    W->>L: write latch (parent still read-latched, so L cannot be split meanwhile)
+    W->>P: release
+    alt leaf has room
+        W->>L: BeginWrite, insert, log PAGE_WRITE and OP_END
+        W->>L: release
+    else leaf full
+        W->>L: release, restart PESSIMISTIC: write latches from the header down, releasing all above the lowest safe node
+    end
+```
+- Every page an operation changed stays write-latched until its page records and OP_END are logged
+  (required by physical undo, ADR 0017). A failed operation restores its pages before releasing them.
+- Borrow/merge latch the left sibling while holding the node: safe because we hold the parent.
+- Scans move right with a try-latch and re-descend on contention (writers may latch right-to-left).
+
+### 5.3 Measured scaling (shared 4-vCPU VM, `bench/results/concurrency_2026-12-09.md`)
+The engine is correct under concurrency (TSan-clean; 4-thread crash tests) but does **not** speed up with
+threads: one thread does 1.6-1.9M B+ tree ops/s, two threads 0.23-0.36M. The buffer pool's single mutex
+is the bottleneck: on its own it falls from 22.6M to 2.25M page accesses/s from one thread to two
+(ADR 0021). Optimistic crabbing is still 1.9-3.8x faster than pessimistic at 4 threads.
 
 ## 6. On-disk formats
 

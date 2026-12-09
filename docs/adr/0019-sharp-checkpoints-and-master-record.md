@@ -28,6 +28,10 @@ Checkpoints bound that work. Recovery must also find the latest checkpoint quick
 
 ## Consequences and trade-offs
 - A checkpoint writes every dirty page: with a large pool, a noticeable pause (not measured yet).
+- **M3:** a checkpoint waits for running write operations and keeps new ones out (checkpoint latch:
+  operations shared, checkpoint exclusive). The list of running transactions is taken inside the log's
+  critical section that appends the checkpoint record, so a COMMIT can never fall between taking the list
+  and placing the record (which would make recovery roll back a committed transaction).
 - **The log is never truncated** in M2, so the file grows forever. Truncating everything before
   min(checkpoint LSN, oldest running transaction's first LSN) is a planned addition.
 - Measured recovery time is linear in the log after the checkpoint: 67.8 ms for 8.0 MB, 388.0 ms for

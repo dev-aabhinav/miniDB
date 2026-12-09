@@ -22,5 +22,8 @@
 | [0018](0018-page-lsn-in-every-page.md) | 8-byte page LSN at the start of every page | Accepted |
 | [0019](0019-sharp-checkpoints-and-master-record.md) | Sharp checkpoints + atomic master record | Accepted |
 | [0020](0020-crash-testing-with-fork-and-sigkill.md) | Crash testing with fork + SIGKILL + simulated power loss | Accepted |
+| [0021](0021-buffer-pool-mutex-and-page-latches.md) | One buffer pool mutex + a reader-writer latch per page | Accepted (measured bottleneck) |
+| [0022](0022-btree-latch-crabbing.md) | B+ tree latch crabbing, optimistic first | Accepted |
+| [0023](0023-hash-table-concurrency.md) | Hash table: directory latch + bucket latches | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.
