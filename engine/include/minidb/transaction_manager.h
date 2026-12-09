@@ -2,6 +2,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,9 @@ namespace minidb {
 //
 // Owns every running Transaction. A Transaction* returned by Begin() stays
 // valid until Commit() or Abort() returns; after that it must not be used.
+//
+// Thread-safe (M3): a mutex protects the table of running transactions and
+// the id counter. One Transaction is used by one thread at a time.
 class TransactionManager {
 public:
     TransactionManager(LogManager* log_manager, BufferPoolManager* bpm)
@@ -44,12 +48,19 @@ public:
     // Appends ABORT for a loser whose undo is complete and forgets it.
     void FinishRollback(Transaction* txn);
 
-    txn_id_t NextTxnId() const { return next_txn_id_; }
-    void SetNextTxnId(txn_id_t id) { next_txn_id_ = id; }
+    txn_id_t NextTxnId() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return next_txn_id_;
+    }
+    void SetNextTxnId(txn_id_t id) {
+        std::lock_guard<std::mutex> lock(mu_);
+        next_txn_id_ = id;
+    }
 
 private:
     LogManager* log_;
     BufferPoolManager* bpm_;
+    mutable std::mutex mu_;   // mutable: locked in const getters too
     txn_id_t next_txn_id_ = 1;
     std::map<txn_id_t, std::unique_ptr<Transaction>> active_;
 };

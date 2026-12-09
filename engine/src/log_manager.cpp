@@ -73,7 +73,7 @@ LogManager::LogManager(const std::string& path) : path_(path) {
             ::close(fd_);
             ThrowErrno("init " + path_);
         }
-        next_lsn_ = kLogFileHeaderSize;
+        next_lsn_.store(kLogFileHeaderSize);
     } else {
         char header[kLogFileHeaderSize];
         ReadUpTo(fd_, header, sizeof(header), 0);
@@ -82,18 +82,18 @@ LogManager::LogManager(const std::string& path) : path_(path) {
             throw std::runtime_error(path_ + " is not a miniDB log file");
         }
         // Until recovery has scanned it, assume the whole file is log.
-        next_lsn_ = static_cast<lsn_t>(st.st_size);
+        next_lsn_.store(static_cast<lsn_t>(st.st_size));
     }
 
-    written_end_ = next_lsn_;
-    durable_end_ = next_lsn_;
+    written_end_ = next_lsn_.load();
+    durable_end_.store(written_end_);
     buffer_.reserve(kBufferSize);
 }
 
 
 LogManager::~LogManager() {
     try {
-        FlushAll();
+        FlushAll();   // no other thread may use a log manager that is being destroyed
     } catch (...) {
         // Destructors must not throw; a failed final flush only loses records
         // that no committed transaction depends on (commits flush themselves).
@@ -105,28 +105,62 @@ LogManager::~LogManager() {
 
 
 lsn_t LogManager::Append(LogRecord& record, Transaction* txn) {
-    // Make room first. A record never straddles a buffer write, which keeps
-    // ReadRecord simple: a record is either entirely in the file or entirely
-    // in the buffer.
-    if (buffer_.size() + kMaxLogRecordSize > kBufferSize) {
-        WriteBuffer();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        AppendLocked(record, txn);
     }
 
-    record.lsn = next_lsn_;
-    if (txn != nullptr) {
-        record.txn_id = txn->id;
-        record.prev_lsn = txn->prev_lsn;
-        txn->prev_lsn = record.lsn;
-    }
-
-    SerializeLogRecord(record, &buffer_);
-
-    next_lsn_ += record.size;
-    ++num_records_;
-    bytes_appended_ += record.size;
-
+    // Outside the lock: the test observer may call FlushAll(), which takes
+    // the same (non-recursive) mutex.
     if (append_observer_) {
         append_observer_(*this, record);
+    }
+    return record.lsn;
+}
+
+
+lsn_t LogManager::AppendCheckpoint(const std::function<void(LogRecord&)>& fill) {
+    LogRecord record;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        record.type = LogRecordType::kCheckpoint;
+        fill(record);
+        AppendLocked(record, nullptr);
+    }
+    if (append_observer_) {
+        append_observer_(*this, record);
+    }
+    return record.lsn;
+}
+
+
+lsn_t LogManager::AppendLocked(LogRecord& record, Transaction* txn) {
+    {
+        // Make room first. A record never straddles a buffer write, which keeps
+        // ReadRecord simple: a record is either entirely in the file or entirely
+        // in the buffer.
+        if (buffer_.size() + kMaxLogRecordSize > kBufferSize) {
+            WriteBuffer();
+        }
+
+        record.lsn = next_lsn_.load();
+        if (txn != nullptr) {
+            // A transaction is used by one thread at a time, so its prev_lsn
+            // is not shared; it is updated here only so the chain is linked
+            // in the same critical section that assigns the LSN.
+            record.txn_id = txn->id;
+            record.prev_lsn = txn->prev_lsn.load();
+            txn->prev_lsn.store(record.lsn);
+            if (record.type == LogRecordType::kCommit || record.type == LogRecordType::kAbort) {
+                txn->end_logged.store(true);
+            }
+        }
+
+        SerializeLogRecord(record, &buffer_);
+
+        next_lsn_.store(record.lsn + record.size);
+        ++num_records_;
+        bytes_appended_ += record.size;
     }
     return record.lsn;
 }
@@ -149,7 +183,7 @@ void LogManager::Sync() {
         }
         ++num_fsyncs_;
     }
-    durable_end_ = written_end_;
+    durable_end_.store(written_end_);
     if (durable_observer_) {
         durable_observer_(durable_end_);
     }
@@ -159,7 +193,13 @@ void LogManager::Sync() {
 void LogManager::FlushUntil(lsn_t lsn) {
     // durable_end_ is the END of the durable bytes; a record that starts
     // before it was written whole (buffers are written whole), so it is durable.
-    if (lsn < durable_end_) {
+    // Checked once without the lock (cheap common case) and again with it
+    // (another thread may have flushed while we waited for the lock).
+    if (lsn < durable_end_.load()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (lsn < durable_end_.load()) {
         return;
     }
     WriteBuffer();
@@ -168,7 +208,13 @@ void LogManager::FlushUntil(lsn_t lsn) {
 
 
 void LogManager::FlushAll() {
-    if (durable_end_ == next_lsn_) {
+    std::lock_guard<std::mutex> lock(mu_);
+    FlushAllLocked();
+}
+
+
+void LogManager::FlushAllLocked() {
+    if (durable_end_.load() == next_lsn_.load()) {
         return;
     }
     WriteBuffer();
@@ -177,7 +223,8 @@ void LogManager::FlushAll() {
 
 
 std::optional<LogRecord> LogManager::ReadRecord(lsn_t lsn) {
-    if (lsn < kLogFileHeaderSize || lsn >= next_lsn_) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (lsn < kLogFileHeaderSize || lsn >= next_lsn_.load()) {
         return std::nullopt;
     }
 
@@ -212,14 +259,15 @@ std::optional<LogRecord> LogManager::ReadRecord(lsn_t lsn) {
 
 
 void LogManager::TruncateTo(lsn_t end) {
-    if (end < kLogFileHeaderSize || end > next_lsn_) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (end < kLogFileHeaderSize || end > next_lsn_.load()) {
         throw std::invalid_argument("LogManager::TruncateTo: bad offset");
     }
     WriteBuffer();
     if (::ftruncate(fd_, static_cast<off_t>(end)) != 0) {
         ThrowErrno("log ftruncate");
     }
-    next_lsn_ = end;
+    next_lsn_.store(end);
     written_end_ = end;
     Sync();
 }

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,7 +35,11 @@ namespace minidb {
 //                  process crash, maybe not a power loss)
 //   next_lsn     : where the next record will go (buffer holds [written_end, next_lsn))
 //
-// Not thread-safe (M3 adds a mutex and group commit).
+// Thread-safe (M3): one mutex serializes appends, flushes and reads. It is
+// held DURING the fsync in FlushUntil, so while one commit waits for the
+// disk, every other thread's append waits too. Group commit (let appends
+// continue during the fsync and let one fsync cover many commits) is the
+// known next step.
 class LogManager {
 public:
     // Opens the log, creating it (with its file header) if it does not exist.
@@ -51,6 +57,12 @@ public:
     // previous record (if txn != nullptr) and buffers it. Returns the LSN.
     lsn_t Append(LogRecord& record, Transaction* txn);
 
+    // Appends a CHECKPOINT record whose contents are filled by `fill` WHILE
+    // the log mutex is held. No other record can be appended in between, so
+    // the list of running transactions `fill` collects is exactly right as of
+    // the checkpoint's position in the log. Returns its LSN.
+    lsn_t AppendCheckpoint(const std::function<void(LogRecord&)>& fill);
+
     // Makes every record with LSN <= lsn durable (write buffer + fsync).
     // Returns immediately if that is already true.
     void FlushUntil(lsn_t lsn);
@@ -67,8 +79,8 @@ public:
     void TruncateTo(lsn_t end);
 
     lsn_t FirstLsn() const { return kLogFileHeaderSize; }
-    lsn_t NextLsn() const { return next_lsn_; }
-    lsn_t DurableEnd() const { return durable_end_; }
+    lsn_t NextLsn() const { return next_lsn_.load(); }
+    lsn_t DurableEnd() const { return durable_end_.load(); }
 
     // Benchmarks only: skip fsync (to measure what it costs). With this off,
     // commits are NOT durable against power loss.
@@ -87,32 +99,39 @@ public:
     void SetAppendObserver(AppendObserver observer) { append_observer_ = std::move(observer); }
 
     // Counters for benchmarks and the dashboard.
-    std::uint64_t NumRecords() const { return num_records_; }
-    std::uint64_t NumFsyncs() const { return num_fsyncs_; }
-    std::uint64_t BytesAppended() const { return bytes_appended_; }
+    std::uint64_t NumRecords() const { return num_records_.load(); }
+    std::uint64_t NumFsyncs() const { return num_fsyncs_.load(); }
+    std::uint64_t BytesAppended() const { return bytes_appended_.load(); }
 
     static constexpr std::size_t kLogFileHeaderSize = 16;
     static constexpr std::size_t kBufferSize = 1 << 20;   // 1 MiB, far above kMaxLogRecordSize
 
 private:
+    // All require mu_ to be held.
+    lsn_t AppendLocked(LogRecord& record, Transaction* txn);
     void WriteBuffer();   // buffer -> file, no fsync
     void Sync();
+    void FlushAllLocked();
 
     std::string path_;
     int fd_ = -1;
 
+    std::mutex mu_;
+
     std::vector<char> buffer_;          // bytes [written_end_, next_lsn_)
-    lsn_t next_lsn_ = 0;
+    // Changed only under mu_; atomic so that NextLsn()/DurableEnd() can be
+    // read cheaply without it (the buffer pool checks DurableEnd often).
+    std::atomic<lsn_t> next_lsn_{0};
     lsn_t written_end_ = 0;
-    lsn_t durable_end_ = 0;
+    std::atomic<lsn_t> durable_end_{0};
 
     bool fsync_enabled_ = true;
     std::function<void(lsn_t)> durable_observer_;
     AppendObserver append_observer_;
 
-    std::uint64_t num_records_ = 0;
-    std::uint64_t num_fsyncs_ = 0;
-    std::uint64_t bytes_appended_ = 0;
+    std::atomic<std::uint64_t> num_records_{0};
+    std::atomic<std::uint64_t> num_fsyncs_{0};
+    std::atomic<std::uint64_t> bytes_appended_{0};
 };
 
 }  // namespace minidb

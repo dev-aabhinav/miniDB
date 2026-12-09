@@ -109,7 +109,7 @@ bool BPlusTree::Insert(KeyType key, ValueType value, Transaction* txn) {
     // Remember where this transaction's log was BEFORE the operation: the
     // OP_END record points there, so rollback can skip all of this
     // operation's page records and undo it in one logical step.
-    lsn_t before = (txn != nullptr) ? txn->prev_lsn : kInvalidLsn;
+    lsn_t before = (txn != nullptr) ? txn->prev_lsn.load() : kInvalidLsn;
 
     if (!InsertImpl(key, value, txn)) {
         return false;   // duplicate key: nothing changed, nothing to undo
@@ -229,7 +229,7 @@ void BPlusTree::FreePage(page_id_t page_id) {
 
 
 bool BPlusTree::Remove(KeyType key, Transaction* txn) {
-    lsn_t before = (txn != nullptr) ? txn->prev_lsn : kInvalidLsn;
+    lsn_t before = (txn != nullptr) ? txn->prev_lsn.load() : kInvalidLsn;
     ValueType removed_value = 0;
 
     if (!RemoveImpl(key, txn, &removed_value)) {

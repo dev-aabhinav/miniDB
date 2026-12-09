@@ -8,9 +8,13 @@
 namespace minidb {
 
 Transaction* TransactionManager::Begin() {
-    auto txn = std::make_unique<Transaction>(next_txn_id_++);
-    Transaction* raw = txn.get();
-    active_[raw->id] = std::move(txn);
+    Transaction* raw;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto txn = std::make_unique<Transaction>(next_txn_id_++);
+        raw = txn.get();
+        active_[raw->id] = std::move(txn);
+    }
 
     LogRecord record;
     record.type = LogRecordType::kBegin;
@@ -30,6 +34,7 @@ void TransactionManager::Commit(Transaction* txn) {
     log_->FlushUntil(lsn);
 
     txn->state = TransactionState::kCommitted;
+    std::lock_guard<std::mutex> lock(mu_);
     active_.erase(txn->id);   // destroys *txn
 }
 
@@ -56,20 +61,25 @@ void TransactionManager::FinishRollback(Transaction* txn) {
     // unfinished rollback and completes it (the CLRs make that cheap).
 
     txn->state = TransactionState::kAborted;
+    std::lock_guard<std::mutex> lock(mu_);
     active_.erase(txn->id);
 }
 
 
 std::vector<std::pair<txn_id_t, lsn_t>> TransactionManager::ActiveTransactions() const {
+    std::lock_guard<std::mutex> lock(mu_);
     std::vector<std::pair<txn_id_t, lsn_t>> out;
     for (const auto& [id, txn] : active_) {
-        out.emplace_back(id, txn->prev_lsn);
+        if (!txn->end_logged.load()) {   // COMMIT/ABORT already in the log: not running
+            out.emplace_back(id, txn->prev_lsn.load());
+        }
     }
     return out;
 }
 
 
 Transaction* TransactionManager::Adopt(txn_id_t id, lsn_t last_lsn) {
+    std::lock_guard<std::mutex> lock(mu_);
     auto txn = std::make_unique<Transaction>(id);
     txn->prev_lsn = last_lsn;
     Transaction* raw = txn.get();

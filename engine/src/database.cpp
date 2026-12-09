@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 
 #include "minidb/crc32.h"
@@ -114,6 +116,11 @@ Database::~Database() {
 
 
 lsn_t Database::Checkpoint() {
+    // Wait for running write operations to finish and keep new ones out: a
+    // sharp checkpoint's promise ("every change before me is on disk") only
+    // holds if no operation is half-done. Readers are not affected.
+    std::unique_lock<std::shared_mutex> quiesce(bpm_->CheckpointLatch());
+
     // 1. WAL rule for everything we are about to write.
     log_->FlushAll();
 
@@ -124,11 +131,12 @@ lsn_t Database::Checkpoint() {
 
     // 3. The checkpoint record lists running transactions (their older
     //    records are still needed for UNDO) and the next transaction id.
-    LogRecord record;
-    record.type = LogRecordType::kCheckpoint;
-    record.active_txns = txns_->ActiveTransactions();
-    record.next_txn_id = txns_->NextTxnId();
-    lsn_t lsn = log_->Append(record, nullptr);
+    //    The list is taken INSIDE the log's critical section, so no COMMIT
+    //    can slip in between taking the list and placing the record.
+    lsn_t lsn = log_->AppendCheckpoint([this](LogRecord& record) {
+        record.active_txns = txns_->ActiveTransactions();
+        record.next_txn_id = txns_->NextTxnId();
+    });
     log_->FlushUntil(lsn);
 
     // 4. Only now, with the checkpoint record durable, publish it.
