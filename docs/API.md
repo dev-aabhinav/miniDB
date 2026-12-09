@@ -210,9 +210,9 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 | `--origin URL` | `MINIDB_ALLOWED_ORIGIN` | `*` | The dashboard's origin, for CORS |
 | `--behind-proxy` | `MINIDB_BEHIND_PROXY=1` | off | Take the client IP from `X-Forwarded-For` (only behind a trusted proxy) |
 
-On first start the server creates the shared tables (a few seconds). `SIGTERM` or `SIGINT` stops it
+On first start the server creates the shared tables. `SIGTERM` or `SIGINT` stops it
 cleanly with a checkpoint. After `SIGKILL` or a power cut the next start runs recovery.
 
-**Disk use (measured):** creating the shared tables writes a 1.59 GB log next to an 11 MB data file,
-because each page change is logged as before and after byte ranges (ADR 0017), and the log is not
-truncated yet. Plan for this until log truncation lands.
+**Startup and disk use ([measured](../bench/results/server_startup_2026-12-09.md)):** the first start
+takes 5.6-6.4 s and writes a 1.59 GB log next to an 11 MB data file, because each page change is logged
+as before and after byte ranges (ADR 0017) and the log is not truncated yet. Later starts take ~0.06 s.

@@ -85,8 +85,8 @@ curl -s -X POST -H "X-Visitor-Token: <token>" --data "SELECT COUNT(*) FROM order
 curl -s -N localhost:8080/api/events                             # live events, 4 messages a second
 ```
 
-Note: creating the shared tables writes a 1.59 GB write-ahead log (measured), because the log is not
-truncated yet. See [docs/API.md](docs/API.md#running-the-server).
+Note: the first start takes about 6 s and writes a 1.59 GB write-ahead log next to an 11 MB data file,
+because the log is not truncated yet ([measured](bench/results/server_startup_2026-12-09.md)).
 
 Docker: not available yet (M10).
 
