@@ -231,10 +231,14 @@ TEST_F(BPlusTreeInsertTest, AscendingDescendingAndRandomOrders) {
 }
 
 
-// Splits must never hold many pages pinned at once: a tiny pool works.
-TEST_F(BPlusTreeInsertTest, InsertsWorkWithATinyPoolAndLeakNoPins) {
+// A small pool works and no pin leaks. Since M3 a pessimistic insert holds
+// write latches (and so pins) on the header, every unsafe ancestor, the leaf
+// and up to two new pages per split level, so "small" means room for about
+// height + 4 pages, not 4 pages as in M1. With these tiny nodes the tree is
+// about 7 levels deep: 16 frames.
+TEST_F(BPlusTreeInsertTest, InsertsWorkWithASmallPoolAndLeakNoPins) {
     DiskManager dm(path_);
-    BufferPoolManager bpm(4, &dm);  // header + node + new sibling + spare
+    BufferPoolManager bpm(16, &dm);
     BPlusTree tree(&bpm, kInvalidPageId, 3, 4);
 
     for (KeyType k = 0; k < 3000; ++k) {

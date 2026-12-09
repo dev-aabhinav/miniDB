@@ -321,9 +321,13 @@ TEST_F(BPlusTreeDeleteTest, RealNodeSizesDeleteHalfThenAll) {
 }
 
 
-TEST_F(BPlusTreeDeleteTest, DeletesWorkWithATinyPoolAndLeakNoPins) {
+// Same reasoning as InsertsWorkWithASmallPoolAndLeakNoPins: a pessimistic
+// remove can hold the header, every unsafe ancestor and one sibling per
+// level, about 2 x height + 1 pages. With max 3 entries per node, 2,000 keys
+// give a 10-level tree (measured), so 24 frames.
+TEST_F(BPlusTreeDeleteTest, DeletesWorkWithASmallPoolAndLeakNoPins) {
     DiskManager dm(path_);
-    BufferPoolManager bpm(4, &dm);  // parent + node + sibling + header
+    BufferPoolManager bpm(24, &dm);
     BPlusTree tree(&bpm, kInvalidPageId, 3, 3);
 
     for (KeyType k = 0; k < 2000; ++k) {
@@ -416,15 +420,22 @@ TEST_F(BPlusTreeDeleteTest, RangeQueriesMatchStdMap) {
 }
 
 
-// The iterator holds one pin at a time, so a full scan over many leaves
-// works even with a 3-frame pool, and releases its pin when it ends.
-TEST_F(BPlusTreeDeleteTest, FullScanHoldsOnePinAtATime) {
+// A scan holds at most two pins at any moment (the current leaf, plus the next
+// one while moving; on the way down, parent + child), so it works even when
+// every frame but two is pinned by someone else, and releases its pin at the end.
+TEST_F(BPlusTreeDeleteTest, FullScanNeedsAtMostTwoFrames) {
     DiskManager dm(path_);
-    BufferPoolManager bpm(3, &dm);
+    BufferPoolManager bpm(16, &dm);
     BPlusTree tree(&bpm, kInvalidPageId, 4, 4);
 
     for (KeyType k = 0; k < 1000; ++k) {
         tree.Insert(k, ValueFor(k));
+    }
+
+    // Occupy all frames but two with pinned pages of our own.
+    std::vector<page_id_t> hogs(bpm.PoolSize() - 2);
+    for (page_id_t& pid : hogs) {
+        bpm.NewPage(&pid);
     }
 
     KeyType expected = 0;
@@ -433,6 +444,9 @@ TEST_F(BPlusTreeDeleteTest, FullScanHoldsOnePinAtATime) {
     }
     EXPECT_EQ(expected, 1000);
 
+    for (page_id_t pid : hogs) {
+        bpm.UnpinPage(pid, false);
+    }
     for (std::size_t i = 0; i < bpm.PoolSize(); ++i) {
         page_id_t pid;
         ASSERT_NO_THROW(bpm.NewPage(&pid)) << "frame " << i << " still pinned";

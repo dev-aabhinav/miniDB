@@ -97,7 +97,7 @@ TEST_F(RecoveryTest, CommittedTransactionSurvivesCrashWithNoPagesFlushed) {
 
 
 TEST_F(RecoveryTest, UncommittedChangesAreUndoneEvenIfTheyReachedDisk) {
-    ASSERT_TRUE(RunInChildAndCrash(prefix_, Options(8), [&](Database& db) {   // tiny pool: evictions
+    ASSERT_TRUE(RunInChildAndCrash(prefix_, Options(16), [&](Database& db) {   // small pool: evictions
         InsertCommitted(db, 0, 200);
 
         BPlusTree tree(db.Bpm(), header_);
@@ -259,7 +259,7 @@ TEST_F(RecoveryTest, LoserThatSpansACheckpointIsFullyUndone) {
 
 // Two transactions interleaved on different keys: one commits, one does not.
 TEST_F(RecoveryTest, InterleavedWinnerAndLoser) {
-    ASSERT_TRUE(RunInChildAndCrash(prefix_, Options(8), [&](Database& db) {
+    ASSERT_TRUE(RunInChildAndCrash(prefix_, Options(16), [&](Database& db) {
         BPlusTree tree(db.Bpm(), header_);
         Transaction* winner = db.Begin();
         Transaction* loser = db.Begin();

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,6 +15,8 @@
 
 namespace minidb {
 
+class BPlusTree;
+
 // Shape of the tree, measured by walking every node.
 struct TreeStats {
     int height = 0;
@@ -24,13 +28,24 @@ struct TreeStats {
 
 
 // Forward iterator over the leaf chain, in key order.
-// Holds exactly one pin: the leaf it is currently on.
+// Holds exactly one pin and one READ latch: the leaf it is currently on.
 //
 //   for (auto it = tree.Begin(lo); it.Valid() && it.Key() < hi; it.Next()) { ... }
+//
+// Concurrency: moving to the next leaf uses a TRY-latch. Writers that merge
+// or borrow may latch a leaf and then its LEFT sibling (right-to-left), so a
+// scan that waited for the right leaf while holding the left one could
+// deadlock with them. If the try fails, the iterator lets go of everything
+// and re-descends from the root to the first key after the last one it
+// returned. The scan sees every key that existed for its whole duration;
+// keys inserted or removed during the scan may or may not be seen.
 class BPlusTreeIterator {
 public:
     BPlusTreeIterator() = default;
-    BPlusTreeIterator(BufferPoolManager* bpm, PageGuard leaf, int index);
+    // resume_from: the smallest key this iterator may still return (the scan's
+    // lower bound); used to re-descend after a failed try-latch.
+    BPlusTreeIterator(const BPlusTree* tree, BufferPoolManager* bpm, PageGuard leaf, int index,
+                      KeyType resume_from);
 
     // False once we have walked past the last key of the last leaf.
     bool Valid() const { return guard_.IsValid(); }
@@ -45,9 +60,11 @@ private:
     // key is found or the chain ends.
     void SkipToValid();
 
+    const BPlusTree* tree_ = nullptr;
     BufferPoolManager* bpm_ = nullptr;
     PageGuard guard_;
     int index_ = 0;
+    KeyType resume_from_ = 0;
 };
 
 
@@ -56,15 +73,30 @@ private:
 // The root page id and node size limits live in a header page, so the
 // tree can be reopened later from just the header page id.
 //
-// Every node access goes through the buffer pool; each Find touches
-// exactly Height() pages plus the header. Not thread-safe.
-//
 // Logging (M2): modifying calls take a Transaction*. When the buffer pool has
 // a log manager, every page change is logged through PageGuard::BeginWrite,
 // and every successful Insert/Remove ends with an OP_END record so that
 // rollback can undo it LOGICALLY (Remove the key / Insert it back) even if
 // the pages have changed shape since (splits, merges). Without a log
 // manager, txn may be nullptr and nothing is logged (the M1 behaviour).
+//
+// Concurrency (M3): Find, Begin, Insert and Remove may be called from many
+// threads at once. Pages are protected by their latches, taken top-down
+// ("latch crabbing"):
+//   - Readers: latch the child (shared), then release the parent.
+//   - Writers, OPTIMISTIC (tried first): shared latches down to the leaf's
+//     parent, exclusive latch on the leaf only. If the leaf would split or
+//     underflow, give up and retry pessimistically.
+//   - Writers, PESSIMISTIC: exclusive latches from the header page down; an
+//     ancestor is released as soon as a node below it is "safe" (cannot split
+//     or underflow), because then the change cannot reach the ancestor.
+// Every page an operation changes stays write-latched until the operation's
+// page records AND its OP_END are in the log. That is what keeps physical
+// undo of an unfinished operation correct after a crash (ADR 0017): no other
+// thread can have changed those pages in between.
+//
+// Height(), Stats() and CheckIntegrity() take one latch at a time, so they
+// see a consistent tree only when no writer is running.
 class BPlusTree {
 public:
     // header_page_id == kInvalidPageId: create a new, empty tree with the
@@ -121,48 +153,119 @@ public:
     int LeafMaxSize() const { return leaf_max_size_; }
     int InternalMaxSize() const { return internal_max_size_; }
 
+    // Benchmarks and tests: turn the optimistic first attempt off (every
+    // write then latches pessimistically from the header page down).
+    void SetOptimisticWrites(bool on) { optimistic_ = on; }
+
+    // How many optimistic writes had to restart pessimistically.
+    std::uint64_t OptimisticRetries() const { return optimistic_retries_.load(); }
+
 private:
-    struct PathEntry {
-        page_id_t page_id;   // an internal node on the way down
-        int child_index;     // which child we followed from it
+    // Everything one write operation holds until it ends.
+    //
+    // std::deque, not std::vector: push_back on a deque never moves existing
+    // elements, so references to guards already stored stay valid while
+    // more are added (code below keeps such references).
+    struct WriteContext {
+        explicit WriteContext(Transaction* t) : txn(t) {}
+
+        Transaction* txn;
+        PageGuard header;                   // write-latched while the root may change
+        std::deque<PageGuard> path;         // write-latched ancestors (root first)
+        std::deque<int> child_index;        // remove: which child was followed from path[i]
+        std::deque<PageGuard> kept;         // pages this operation changed (or freed)
+        std::vector<page_id_t> to_free;     // pages to drop from the pool at the end
+
+        // Drop latches on ancestors that this operation can no longer change.
+        void ReleaseAncestors() {
+            header.Release();
+            path.clear();
+            child_index.clear();
+        }
+
+        PageGuard& Keep(PageGuard&& guard) {
+            kept.push_back(std::move(guard));
+            return kept.back();
+        }
+
+        // Log every pending page change (latches stay held).
+        void LogAll() {
+            header.LogPending();
+            for (PageGuard& g : path) g.LogPending();
+            for (PageGuard& g : kept) g.LogPending();
+        }
+
+        // The operation failed half-way: put every page back as it was.
+        void RestoreAll() {
+            header.RestoreSnapshot();
+            for (PageGuard& g : path) g.RestoreSnapshot();
+            for (PageGuard& g : kept) g.RestoreSnapshot();
+        }
+
+        void ReleaseAll() {
+            kept.clear();
+            path.clear();
+            child_index.clear();
+            header.Release();
+        }
     };
 
-    void SetRootPageId(page_id_t root, Transaction* txn);
+    enum class Attempt { kDone, kNotFound, kRetry };
 
-    bool InsertImpl(KeyType key, ValueType value, Transaction* txn);
-    bool RemoveImpl(KeyType key, Transaction* txn, ValueType* removed_value);
+    void SetRootPageId(PageGuard& header, page_id_t root, Transaction* txn);
+
+    // Runs one write operation: optimistic attempt, pessimistic fallback,
+    // OP_END while latches are held, cleanup on exceptions.
+    template <typename Optimistic, typename Pessimistic>
+    bool RunWrite(Transaction* txn, OpKind op, KeyType key, ValueType* value,
+                  Optimistic optimistic, Pessimistic pessimistic);
+
+    Attempt InsertOptimistic(KeyType key, ValueType value, WriteContext& ctx);
+    bool InsertPessimistic(KeyType key, ValueType value, WriteContext& ctx);
+    Attempt RemoveOptimistic(KeyType key, WriteContext& ctx, ValueType* removed_value);
+    bool RemovePessimistic(KeyType key, WriteContext& ctx, ValueType* removed_value);
+
+    // Optimistic descent: shared latches down to the leaf's parent, then an
+    // exclusive latch on the leaf. Returns an empty guard if the tree is empty.
+    // `leaf_is_root` tells whether the leaf has no parent.
+    PageGuard DescendToLeafForWrite(KeyType key, bool* leaf_is_root);
 
     // Appends the OP_END record that makes a finished Insert/Remove undoable
-    // as one logical step. undo_next = the transaction's last LSN before the
-    // operation started. No-op without a log manager or while compensating.
+    // as one logical step (or, while compensating, the CLR that closes an
+    // inverse operation). undo_next = the transaction's last LSN before the
+    // operation started. No-op without a log manager.
     void LogOperationEnd(Transaction* txn, OpKind op, KeyType key, ValueType value, lsn_t undo_next);
-
-    // Drops a page that is no longer part of the tree.
-    void FreePage(page_id_t page_id);
 
     int LeafMinSize() const { return (leaf_max_size_ + 1) / 2; }          // ceil(max / 2)
     int InternalMinSize() const { return (internal_max_size_ + 1) / 2; }  // ceil(max / 2)
 
-    // Fix the underfull child at `index` of `parent` by borrowing from a
-    // sibling (returns false) or merging with one (returns true: the parent
-    // lost a child and may now be underfull itself).
-    bool FixLeafUnderflow(PageGuard& parent, int index, Transaction* txn);
-    bool FixInternalUnderflow(PageGuard& parent, int index, Transaction* txn);
+    // "Safe" nodes: the operation cannot propagate above them.
+    bool SafeForInsert(const PageGuard& node) const;
+    bool SafeForRemove(const PageGuard& node, bool is_root) const;
+
+    // Fix the underfull child `node` at position `index` of `parent` by
+    // borrowing from a sibling (returns false) or merging with one (returns
+    // true: the parent lost a child and may now be underfull itself).
+    // `node` is handed over: it ends up in ctx.kept.
+    bool FixLeafUnderflow(PageGuard& parent, int index, PageGuard node, WriteContext& ctx);
+    bool FixInternalUnderflow(PageGuard& parent, int index, PageGuard node, WriteContext& ctx);
 
     // Removes children[index] and keys[index] (index >= 1) from a node.
     static void RemoveFromInternal(InternalNode* node, int index);
 
-    // After `left` split into left + right, tell the parent (the last
-    // entry of `path`) that keys >= `separator` now live in `right`.
+    // After `left` split into left + right, tell the parent (the last guard
+    // of ctx.path) that keys >= `separator` now live in `right`.
     // Recurses upward if the parent is full; makes a new root at the top.
-    void InsertIntoParent(std::vector<page_id_t>& path, page_id_t left,
-                          KeyType separator, page_id_t right, Transaction* txn);
+    void InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType separator, page_id_t right);
 
     BufferPoolManager* bpm_;
     page_id_t header_page_id_;
 
     int leaf_max_size_;
     int internal_max_size_;
+
+    bool optimistic_ = true;
+    mutable std::atomic<std::uint64_t> optimistic_retries_{0};
 };
 
 }  // namespace minidb

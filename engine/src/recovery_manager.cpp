@@ -4,6 +4,8 @@
 #include <cstring>
 #include <map>
 #include <queue>
+#include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -37,11 +39,17 @@ lsn_t UndoRecord(const LogRecord& record, Transaction* txn, BufferPoolManager* b
     switch (record.type) {
         case LogRecordType::kPageWrite: {
             // Physical undo of a change from an operation that never finished.
-            // Safe because nothing else can have changed these bytes since:
-            // operations run one at a time (M3 keeps this true by holding an
-            // operation's write latches until it finishes).
+            // Safe because nothing else can have changed these bytes since: an
+            // operation keeps every page it changed write-latched until its
+            // OP_END is logged (BPlusTree::RunWrite), so an operation without
+            // an OP_END never released them.
+            //
+            // Raw latch instead of a PageGuard + BeginWrite: that would log an
+            // (undoable) kPageWrite; an undo step must be a redo-only kClrPage.
+            std::shared_lock<std::shared_mutex> no_checkpoint(bpm->CheckpointLatch());
             bpm->GetDiskManager()->EnsurePage(record.page_id);
             Page* page = bpm->FetchPage(record.page_id);
+            page->WLatch();
             std::memcpy(page->GetData() + record.offset, record.before.data(), record.before.size());
 
             // The compensation record is REDO-ONLY: its "after" is the restored
@@ -55,6 +63,7 @@ lsn_t UndoRecord(const LogRecord& record, Transaction* txn, BufferPoolManager* b
             lsn_t lsn = log->Append(clr, txn);
 
             SetPageLsn(page->GetData(), lsn);
+            page->WUnlatch();
             bpm->UnpinPage(record.page_id, true);
             return record.prev_lsn;
         }
@@ -65,13 +74,19 @@ lsn_t UndoRecord(const LogRecord& record, Transaction* txn, BufferPoolManager* b
             // by bytes. The inverse operation's own page writes are logged
             // normally (kPageWrite), so a crash in the middle of it is undone
             // physically and then this OP_END is undone again.
+            //
+            // The CLR that closes the inverse operation is written BY the tree
+            // (BPlusTree::LogOperationEnd, while it still holds its latches),
+            // for the same reason the OP_END is: see RunWrite.
             txn->compensating = true;
+            txn->compensation_undo_next = record.undo_next;
+            bool changed = false;
             try {
                 BPlusTree tree(bpm, record.tree_header_page);
                 if (record.op == OpKind::kInsert) {
-                    tree.Remove(record.key, txn);
+                    changed = tree.Remove(record.key, txn);
                 } else {
-                    tree.Insert(record.key, record.value, txn);
+                    changed = tree.Insert(record.key, record.value, txn);
                 }
             } catch (...) {
                 txn->compensating = false;
@@ -79,10 +94,15 @@ lsn_t UndoRecord(const LogRecord& record, Transaction* txn, BufferPoolManager* b
             }
             txn->compensating = false;
 
-            LogRecord clr;
-            clr.type = LogRecordType::kClr;
-            clr.undo_next = record.undo_next;
-            log->Append(clr, txn);
+            if (!changed) {
+                // The inverse found nothing to do (possible only without
+                // isolation, before M4). Still close the step with a CLR so it
+                // is never attempted again. No page changed, so no latch needed.
+                LogRecord clr;
+                clr.type = LogRecordType::kClr;
+                clr.undo_next = record.undo_next;
+                log->Append(clr, txn);
+            }
             return record.undo_next;
         }
 

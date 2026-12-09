@@ -12,6 +12,9 @@ void PageGuard::BeginWrite(Transaction* txn) {
     if (writing_) {
         return;   // already declared: keep the ORIGINAL snapshot
     }
+    if (mode_ == LatchMode::kRead) {
+        throw std::logic_error("PageGuard::BeginWrite on a page latched for reading");
+    }
 
     LogManager* log = bpm_->GetLogManager();
     if (log != nullptr) {
@@ -24,6 +27,22 @@ void PageGuard::BeginWrite(Transaction* txn) {
 
     writing_ = true;
     txn_ = txn;
+}
+
+
+void PageGuard::LogPending() {
+    if (page_ != nullptr && writing_ && snapshot_ != nullptr && LogChanges()) {
+        dirty_ = true;
+        // New baseline: later changes (if any) will be logged as a new record.
+        std::memcpy(snapshot_.get(), page_->GetData(), kPageSize);
+    }
+}
+
+
+void PageGuard::RestoreSnapshot() {
+    if (page_ != nullptr && writing_ && snapshot_ != nullptr) {
+        std::memcpy(page_->GetData(), snapshot_.get(), kPageSize);
+    }
 }
 
 
@@ -73,6 +92,8 @@ void PageGuard::Release() {
         return;
     }
 
+    // 1. Log, while still latched: once the latch is released other threads
+    //    may change the page, and our record must describe OUR change only.
     if (writing_) {
         if (snapshot_ != nullptr) {
             // Logged write: dirty only if something really changed.
@@ -85,9 +106,16 @@ void PageGuard::Release() {
         }
     }
 
+    // 2. Unlatch, 3. unpin (a latched page must always be pinned).
+    if (mode_ == LatchMode::kRead) {
+        page_->RUnlatch();
+    } else if (mode_ == LatchMode::kWrite) {
+        page_->WUnlatch();
+    }
     bpm_->UnpinPage(page_->GetPageId(), dirty_);
 
     page_ = nullptr;
+    mode_ = LatchMode::kNone;
     dirty_ = false;
     writing_ = false;
     txn_ = nullptr;
