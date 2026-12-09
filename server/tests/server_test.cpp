@@ -4,6 +4,9 @@
 #include <gtest/gtest.h>
 #include <httplib.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -364,6 +367,35 @@ TEST_F(ServerTest, RateLimiterForgetsOldAddresses) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     vm.Sweep();
     EXPECT_EQ(vm.TrackedAddresses(), 0u);
+}
+
+
+// A POST without a body and without a Content-Length header (what
+// `curl -X POST` sends) must be answered at once, not after the read timeout.
+TEST_F(ServerTest, BodylessPostsAnswerAtOnce) {
+    for (const char* path : {"/api/session", "/api/loadtest", "/api/crashlab/run"}) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(fd, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<std::uint16_t>(port_));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        std::string req = std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        ASSERT_EQ(::send(fd, req.data(), req.size(), 0), static_cast<ssize_t>(req.size()));
+        timeval tv{3, 0};   // give up after 3 s (the bug made it 10 s)
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        auto start = std::chrono::steady_clock::now();
+        char buf[512];
+        ssize_t n = ::recv(fd, buf, sizeof(buf) - 1, 0);
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        ::close(fd);
+        ASSERT_GT(n, 0) << path << ": no answer within 3 s";
+        buf[n] = '\0';
+        EXPECT_LT(secs, 2.0) << path;
+        // /api/session creates one (201); the others need a token (401).
+        EXPECT_TRUE(Has(buf, "HTTP/1.1 201") || Has(buf, "HTTP/1.1 401")) << path << ": " << buf;
+    }
 }
 
 

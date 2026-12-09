@@ -232,7 +232,13 @@ void ApiServer::Routes() {
         SendJson(res, 200, w.Str());
     });
 
-    s.Post("/api/session", [this](const httplib::Request& req, httplib::Response& res) {
+    // POSTs that take no body are registered with a ContentReader parameter:
+    // httplib then calls the handler BEFORE reading a body, and we never read
+    // one. Otherwise a POST without a Content-Length header (curl -X POST
+    // sends none) makes httplib read "until the connection closes", which
+    // only ends at the 10 s read timeout. HTTP/1.1 says such a request has no
+    // body; browsers always send Content-Length: 0.
+    s.Post("/api/session", [this](const httplib::Request& req, httplib::Response& res, const httplib::ContentReader&) {
         std::string error;
         std::optional<std::string> token = visitors_->Create(ClientIp(req), &error);
         if (!token) {
@@ -618,7 +624,7 @@ void ApiServer::Routes() {
         SendJson(res, 200, w.Str());
     });
 
-    s.Post("/api/loadtest", [this](const httplib::Request& req, httplib::Response& res) {
+    s.Post("/api/loadtest", [this](const httplib::Request& req, httplib::Response& res, const httplib::ContentReader&) {
         std::shared_ptr<Visitor> v = Authorize(req, res);
         if (!v) return;
         if (load_test_ == nullptr) {
@@ -682,7 +688,7 @@ void ApiServer::Routes() {
         SendJson(res, 200, w.Str());
     });
 
-    s.Post("/api/crashlab/run", [this](const httplib::Request& req, httplib::Response& res) {
+    s.Post("/api/crashlab/run", [this](const httplib::Request& req, httplib::Response& res, const httplib::ContentReader&) {
         std::shared_ptr<Visitor> v = Authorize(req, res);
         if (!v) return;
         if (crash_lab_ == nullptr) {
