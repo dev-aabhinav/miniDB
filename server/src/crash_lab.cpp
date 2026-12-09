@@ -38,6 +38,11 @@ Child Spawn(const std::string& path, const std::string& mode, const std::string&
     // async-signal-safe functions (no allocation).
     std::vector<char*> argv = {const_cast<char*>(path.c_str()), const_cast<char*>(mode.c_str()),
                                const_cast<char*>(prefix.c_str()), nullptr};
+    // The server blocks SIGTERM / SIGINT in all threads (main.cpp waits for
+    // them with sigwait), and a signal mask survives fork and exec: the child
+    // must start with nothing blocked, like any program.
+    sigset_t nothing;
+    sigemptyset(&nothing);
     pid_t parent = ::getpid();
     pid_t pid = ::fork();
     if (pid < 0) throw std::runtime_error(std::string("fork: ") + std::strerror(errno));
@@ -46,6 +51,7 @@ Child Spawn(const std::string& path, const std::string& mode, const std::string&
         // If the server died between fork and prctl, the signal will never
         // come: the child now belongs to another process. Give up.
         if (::getppid() != parent) ::_exit(126);
+        ::sigprocmask(SIG_SETMASK, &nothing, nullptr);
         ::dup2(p[1], STDOUT_FILENO);
         ::dup2(p[1], STDERR_FILENO);
         ::close(p[0]);

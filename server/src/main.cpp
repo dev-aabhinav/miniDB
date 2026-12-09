@@ -48,7 +48,22 @@ std::string SelfDir() {
 }  // namespace
 
 
+int Run(int argc, char** argv);
+
 int main(int argc, char** argv) {
+    // A failure while starting (a database that cannot be opened, a port in
+    // use...) must say what happened instead of std::terminate's "terminate
+    // called after throwing".
+    try {
+        return Run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "miniDB: %s\n", e.what());
+        return 1;
+    }
+}
+
+
+int Run(int argc, char** argv) {
     std::string data = Env("MINIDB_DATA_DIR", "data");
     std::string host = Env("MINIDB_HOST", "0.0.0.0");
     int port = std::atoi(Env("MINIDB_PORT", "8080").c_str());
