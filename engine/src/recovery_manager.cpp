@@ -236,16 +236,50 @@ RecoveryStats RecoveryManager::Recover(lsn_t checkpoint_lsn) {
     start = Clock::now();
     txns_->SetNextTxnId(max_txn_id + 1);
 
-    // Max-heap of (next LSN to undo, transaction). Always undoing the newest
-    // record overall guarantees that an unfinished operation (always the
-    // newest records) is undone physically before any logical undo touches
-    // the same pages.
-    std::priority_queue<std::pair<lsn_t, Transaction*>> todo;
+    // 3a. UNFINISHED OPERATIONS FIRST, physically. A loser's newest records
+    //     may be the page writes of an operation that never reached its OP_END
+    //     (cut by the crash). Physical undo restores before-images, which is
+    //     only safe while no one else has changed those pages since. In
+    //     normal running nobody did (the operation held their latches until
+    //     the crash). But recovery's own LOGICAL undos (3b) are new operations
+    //     that can touch any page, e.g. a Remove that merges with a neighbour.
+    //     So every unfinished operation of every loser is put back first,
+    //     while its pages are still exactly as it left them; only then does
+    //     logical undo start.
+    //     (Before this, both kinds ran in one newest-first pass: another
+    //     loser's later, finished operation was undone logically first, and
+    //     then the physical undo overwrote its changes. Found by the 4-thread
+    //     crash test; see RecoveryTest.UnfinishedOperationsAreUndoneBeforeLogicalUndo.)
+    std::priority_queue<std::pair<lsn_t, Transaction*>> tails;
     for (const auto& [id, last] : active) {
         Transaction* txn = txns_->Adopt(id, last);
-        todo.push({last, txn});
+        tails.push({last, txn});
+    }
+    // Max-heap of (next LSN to undo, transaction) for 3b.
+    std::priority_queue<std::pair<lsn_t, Transaction*>> todo;
+    while (!tails.empty()) {
+        auto [next, txn] = tails.top();
+        tails.pop();
+        std::optional<LogRecord> record;
+        if (next != kInvalidLsn) {
+            record = log_->ReadRecord(next);
+            if (!record) {
+                throw std::runtime_error("recovery: undo cannot read LSN " + std::to_string(next));
+            }
+        }
+        if (record && record->type == LogRecordType::kPageWrite) {
+            ++stats.undo_physical;
+            AddLine(&stats, "undo (physical, unfinished operation): " + record->Describe());
+            tails.push({UndoRecord(*record, txn, bpm_, log_), txn});
+        } else if (record && record->type == LogRecordType::kClrPage) {
+            // Part of an earlier, interrupted physical undo: continue past it.
+            tails.push({record->undo_next, txn});
+        } else {
+            todo.push({next, txn});   // the tail is done: the rest is logical
+        }
     }
 
+    // 3b. Everything else, newest record first across all losers.
     while (!todo.empty()) {
         auto [next, txn] = todo.top();
         todo.pop();

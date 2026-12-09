@@ -334,6 +334,62 @@ TEST_F(RecoveryTest, LogFoundAtOpenIsMadeDurableBeforeRecoveryUsesIt) {
 }
 
 
+// Two losers at the crash: B in the MIDDLE of an insert (its page write is
+// in the log, its OP_END is not), A with finished inserts logged AFTER it.
+// Recovery must undo B's unfinished operation physically BEFORE undoing A's
+// inserts logically: A's inverse Removes can make a leaf underflow and borrow
+// from B's leaf, and restoring B's before-image after that would overwrite
+// the borrow. Found as "one key of an unacknowledged transaction left behind"
+// by the 4-thread crash test.
+//
+// Leaves hold at most 4 keys (at least 2); 18 sequential inserts give
+//   ... [90 100 110] | [120 130 140] [150 160 170]   (the last two share a
+//                                                      parent with room for one child)
+//   B (thread): Insert(135) into [120 130 140]; stopped right after its page
+//               write was logged, still holding that leaf's latch
+//   A (main):   Insert(151), Insert(152): one split to the RIGHT of B's leaf,
+//               [150 151 152] [160 170]; history never touches B's leaf
+//   crash. Undo of A: Remove(152), Remove(151) leaves [150], which borrows
+//   B's leaf's last key (140). Undoing B physically after that would put 140
+//   back into B's leaf too: two copies of 140, keys out of order.
+TEST_F(RecoveryTest, UnfinishedOperationsAreUndoneBeforeLogicalUndo) {
+    std::atomic<int> stage{0};
+    std::atomic<txn_id_t> b_id{0};
+    DatabaseOptions o = Options(64);
+    o.append_observer = [&](LogManager& log, const LogRecord& r) {
+        if (stage.load() == 1 && r.type == LogRecordType::kPageWrite && r.txn_id == b_id.load()) {
+            stage = 2;                                   // B: page write logged, OP_END not yet
+            while (stage.load() != 3) std::this_thread::yield();
+            FlushLogAndDie(&log);                        // everything A did is in the log too
+        }
+    };
+    ASSERT_TRUE(RunInChildAndCrash(prefix_, o, [&](Database& db) {
+        BPlusTree tree(db.Bpm(), header_);
+        Transaction* setup = db.Begin();
+        for (std::int64_t k = 0; k <= 170; k += 10) tree.Insert(k, V(k), setup);
+        db.Commit(setup);
+
+        std::thread b([&] {
+            Transaction* txn_b = db.Begin();
+            b_id = txn_b->id;
+            stage = 1;
+            tree.Insert(135, V(135), txn_b);   // never returns: the observer kills the process
+        });
+        while (stage.load() != 2) std::this_thread::yield();
+        Transaction* txn_a = db.Begin();
+        for (std::int64_t k : {151, 152}) tree.Insert(k, V(k), txn_a);
+        stage = 3;
+        b.join();
+    }));
+
+    KV committed;
+    for (std::int64_t k = 0; k <= 170; k += 10) committed[k] = V(k);
+    RecoveryStats stats = ExpectAfterRecovery(committed);
+    EXPECT_EQ(stats.losers, 2u);
+    EXPECT_GE(stats.undo_physical, 1u);
+}
+
+
 TEST_F(RecoveryTest, CleanShutdownNeedsNoRedo) {
     {
         Database db(prefix_, Options());
