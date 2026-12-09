@@ -49,7 +49,7 @@ cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_TSAN=ON -DMINIDB_
 Long crash test (forks and kills a child 200 times, verifies every recovery):
 
 ```bash
-./build/crash_test 200          # add "1" as a second argument to also simulate power loss
+./build/crash_test 200 0 1 25000 4   # 200 kills, power loss off (1 = on), seed 1, max delay us, 4 threads
 ```
 
 Docker: not available yet (M10).
