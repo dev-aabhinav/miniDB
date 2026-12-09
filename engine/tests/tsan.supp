@@ -19,3 +19,7 @@
 deadlock:minidb::Page::RLatch
 deadlock:minidb::Page::WLatch
 deadlock:minidb::Page::TryRLatch
+# The scan iterator only TRY-latches while holding a leaf (never waits), so it
+# cannot be part of a deadlock. Named explicitly because the compiler may
+# inline TryRLatch into it, and then the line above no longer matches (M5).
+deadlock:minidb::BPlusTreeIterator::SkipToValid

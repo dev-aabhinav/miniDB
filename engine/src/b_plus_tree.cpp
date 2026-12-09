@@ -839,21 +839,21 @@ void BPlusTreeIterator::SkipToValid() {
             index_ = 0;
             continue;
         }
+        // Re-descend IN THIS LOOP (not through Begin(), whose iterator would
+        // call SkipToValid again: under heavy contention that recursed once
+        // per failed try, without bound). Holding nothing while descending.
         guard_.Release();
-        *this = tree_->Begin(resume_from_);
-        return;
+        guard_ = tree_->FindLeaf(resume_from_.data(), &index_);
     }
 }
 
 
-BPlusTreeIterator BPlusTree::Begin(std::string_view lo_bytes) const {
-    CheckKeySize(lo_bytes);
-    const char* lo = lo_bytes.data();
+PageGuard BPlusTree::FindLeaf(const char* lo, int* index) const {
     PageGuard guard = FetchPageRead(bpm_, header_page_id_);
     page_id_t root = guard.As<TreeHeaderPage>()->root_page_id;
 
     if (root == kInvalidPageId) {
-        return BPlusTreeIterator();
+        return PageGuard();
     }
 
     guard = FetchPageRead(bpm_, root);
@@ -861,10 +861,21 @@ BPlusTreeIterator BPlusTree::Begin(std::string_view lo_bytes) const {
         guard = FetchPageRead(bpm_, guard.As<InternalNode>()->ChildFor(lo));
     }
 
-    // lo may be bigger than every key in this leaf; SkipToValid then moves
-    // on to the next leaf.
-    int index = guard.As<LeafNode>()->LowerBound(lo);
-    return BPlusTreeIterator(this, bpm_, std::move(guard), index, std::string(lo_bytes));
+    // lo may be bigger than every key in this leaf; the iterator's
+    // SkipToValid then moves on to the next leaf.
+    *index = guard.As<LeafNode>()->LowerBound(lo);
+    return guard;
+}
+
+
+BPlusTreeIterator BPlusTree::Begin(std::string_view lo_bytes) const {
+    CheckKeySize(lo_bytes);
+    int index = 0;
+    PageGuard leaf = FindLeaf(lo_bytes.data(), &index);
+    if (!leaf.IsValid()) {
+        return BPlusTreeIterator();
+    }
+    return BPlusTreeIterator(this, bpm_, std::move(leaf), index, std::string(lo_bytes));
 }
 
 

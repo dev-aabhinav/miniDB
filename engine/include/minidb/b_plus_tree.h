@@ -188,6 +188,12 @@ public:
     std::uint64_t OptimisticRetries() const { return optimistic_retries_.load(); }
 
 private:
+    friend class BPlusTreeIterator;   // re-descends with FindLeaf
+
+    // Read-crabs from the root to the leaf where key `lo` is or would be;
+    // *index = its position there. Empty guard if the tree is empty.
+    PageGuard FindLeaf(const char* lo, int* index) const;
+
     // Everything one write operation holds until it ends.
     //
     // std::deque, not std::vector: push_back on a deque never moves existing
