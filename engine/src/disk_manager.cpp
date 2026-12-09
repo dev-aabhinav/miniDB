@@ -28,7 +28,9 @@ off_t PageOffset(page_id_t page_id) {
 DiskManager::DiskManager(const std::string& file_path)
     : file_path_(file_path) {
 
-    fd_ = ::open(file_path_.c_str(), O_RDWR | O_CREAT, 0644);
+    // O_CLOEXEC: a program this process starts (the crash lab worker) must
+    // not inherit the data file.
+    fd_ = ::open(file_path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
 
     if (fd_ < 0) {
         ThrowErrno("open " + file_path_);

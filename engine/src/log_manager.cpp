@@ -50,7 +50,7 @@ std::size_t ReadUpTo(int fd, char* out, std::size_t len, off_t offset) {
 
 
 LogManager::LogManager(const std::string& path) : path_(path) {
-    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT, 0644);
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);   // O_CLOEXEC: see DiskManager
     if (fd_ < 0) {
         ThrowErrno("open " + path_);
     }

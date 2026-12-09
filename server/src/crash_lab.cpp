@@ -30,7 +30,10 @@ struct Child {
 
 Child Spawn(const std::string& path, const std::string& mode, const std::string& prefix) {
     int p[2];
-    if (::pipe(p) != 0) throw std::runtime_error(std::string("pipe: ") + std::strerror(errno));
+    // O_CLOEXEC on both ends: the child gets the write end as its stdout /
+    // stderr through dup2 (which clears the flag on the copies); nothing else
+    // of ours survives its exec. (A second child must not hold this pipe.)
+    if (::pipe2(p, O_CLOEXEC) != 0) throw std::runtime_error(std::string("pipe: ") + std::strerror(errno));
     // argv is built BEFORE fork: after fork, the child may only call
     // async-signal-safe functions (no allocation).
     std::vector<char*> argv = {const_cast<char*>(path.c_str()), const_cast<char*>(mode.c_str()),

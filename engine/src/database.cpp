@@ -33,7 +33,7 @@ std::string DirectoryOf(const std::string& path) {
 
 
 lsn_t Database::ReadMasterRecord(const std::string& path) {
-    int fd = ::open(path.c_str(), O_RDONLY);
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return kInvalidLsn;   // never checkpointed
     }
@@ -66,7 +66,7 @@ void Database::WriteMasterRecord(const std::string& path, lsn_t checkpoint_lsn) 
     // old one, fsync the directory. rename() is atomic, so after a crash the
     // master record is either entirely old or entirely new, never half-written.
     const std::string tmp = path + ".tmp";
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) ThrowErrno("open " + tmp);
     if (::pwrite(fd, buf, sizeof(buf), 0) != static_cast<ssize_t>(sizeof(buf)) || ::fsync(fd) != 0) {
         ::close(fd);
@@ -78,7 +78,7 @@ void Database::WriteMasterRecord(const std::string& path, lsn_t checkpoint_lsn) 
 
     // The rename itself is a change to the directory: fsync the directory so
     // the new name survives a power loss.
-    int dir = ::open(DirectoryOf(path).c_str(), O_RDONLY);
+    int dir = ::open(DirectoryOf(path).c_str(), O_RDONLY | O_CLOEXEC);
     if (dir >= 0) {
         ::fsync(dir);
         ::close(dir);

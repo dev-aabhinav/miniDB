@@ -2,9 +2,11 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdio>
 #include <thread>
 
 #include "crash_workload.h"
@@ -118,6 +120,31 @@ TEST(EventLogTest, PoolSnapshotsWhileWritersRun) {
         }
         done = true;
         viewer.join();
+    }
+    crashtest::RemoveDatabaseFiles(prefix);
+}
+
+// The server starts other programs (the crash lab's worker). None of them
+// may inherit the database's files: every descriptor the engine opens is
+// close-on-exec. Checked on the open database through /proc/self/fd.
+TEST(DatabaseFilesTest, AreClosedOnExec) {
+    std::string prefix = "events_cloexec_" + std::to_string(::getpid());
+    crashtest::RemoveDatabaseFiles(prefix);
+    {
+        Database db(prefix);
+        int checked = 0;
+        for (int fd = 0; fd < 1024; ++fd) {
+            char link[64];
+            char target[4096];
+            std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+            ssize_t n = ::readlink(link, target, sizeof(target) - 1);
+            if (n <= 0) continue;
+            target[n] = '\0';
+            if (std::string(target).find(prefix) == std::string::npos) continue;
+            EXPECT_TRUE(::fcntl(fd, F_GETFD) & FD_CLOEXEC) << target;
+            ++checked;
+        }
+        EXPECT_GE(checked, 2);   // at least the data file and the log
     }
     crashtest::RemoveDatabaseFiles(prefix);
 }
