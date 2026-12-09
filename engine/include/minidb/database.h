@@ -12,6 +12,7 @@
 #include "minidb/lock_manager.h"
 #include "minidb/log_manager.h"
 #include "minidb/recovery_manager.h"
+#include "minidb/sql/stats.h"
 #include "minidb/transaction.h"
 #include "minidb/transaction_manager.h"
 
@@ -71,6 +72,8 @@ public:
     LockManager* Locks() { return locks_.get(); }
     // Tables and indexes (M5). Created with the database (page 0).
     minidb::Catalog* Catalog() { return catalog_.get(); }
+    // Table statistics for the SQL planner (M6), shared by all sessions.
+    sql::StatsManager* Stats() { return &stats_; }
 
     // What the recovery at open did (empty-ish for a fresh database).
     const RecoveryStats& LastRecovery() const { return recovery_; }
@@ -94,6 +97,7 @@ private:
     std::unique_ptr<LockManager> locks_;            // destroyed after txns_ (which points to it)
     std::unique_ptr<TransactionManager> txns_;
     std::unique_ptr<minidb::Catalog> catalog_;      // destroyed first: its heaps and trees use the pool
+    sql::StatsManager stats_;                       // after catalog_: refers to its TableInfo objects
 
     RecoveryStats recovery_;
     txn_id_t next_txn_id_after_recovery_ = 1;

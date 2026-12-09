@@ -19,6 +19,13 @@ const std::set<std::string>& Reserved() {
     return words;
 }
 
+// A binary expression is reported at the start of its left operand
+// ("age + 1" at 'age', not at '+'): that is where the reader's eye goes.
+void StartAtFirstChild(Expr* e) {
+    e->line = e->children[0]->line;
+    e->column_pos = e->children[0]->column_pos;
+}
+
 class Parser {
 public:
     explicit Parser(std::vector<Token> tokens) : t_(std::move(tokens)) {}
@@ -305,6 +312,7 @@ private:
             const Token& at = Next();
             ExprPtr e = Make(ExprKind::kOr, at);
             e->children.push_back(std::move(left));
+            StartAtFirstChild(e.get());
             e->children.push_back(ParseAnd());
             left = std::move(e);
         }
@@ -317,6 +325,7 @@ private:
             const Token& at = Next();
             ExprPtr e = Make(ExprKind::kAnd, at);
             e->children.push_back(std::move(left));
+            StartAtFirstChild(e.get());
             e->children.push_back(ParseNot());
             left = std::move(e);
         }
@@ -342,6 +351,7 @@ private:
             ExprPtr e = Make(ExprKind::kCompare, at);
             e->op = at.text;
             e->children.push_back(std::move(left));
+            StartAtFirstChild(e.get());
             e->children.push_back(ParseSum());
             return e;
         }
@@ -353,6 +363,7 @@ private:
         if (Accept("between")) {
             ExprPtr e = Make(ExprKind::kBetween, at);
             e->children.push_back(std::move(left));
+            StartAtFirstChild(e.get());
             e->children.push_back(ParseSum());
             Expect("and");
             e->children.push_back(ParseSum());
@@ -366,6 +377,7 @@ private:
             e->negated = Accept("not");
             Expect("null");
             e->children.push_back(std::move(left));
+            StartAtFirstChild(e.get());
             return e;
         }
         return left;
@@ -378,6 +390,7 @@ private:
             ExprPtr e = Make(ExprKind::kArithmetic, at);
             e->op = at.text;
             e->children.push_back(std::move(left));
+            StartAtFirstChild(e.get());
             e->children.push_back(ParseProduct());
             left = std::move(e);
         }
@@ -391,6 +404,7 @@ private:
             ExprPtr e = Make(ExprKind::kArithmetic, at);
             e->op = at.text;
             e->children.push_back(std::move(left));
+            StartAtFirstChild(e.get());
             e->children.push_back(ParseUnary());
             left = std::move(e);
         }
