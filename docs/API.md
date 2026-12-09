@@ -86,6 +86,17 @@ Keys are decoded to their column values (the RID suffix of non-unique indexes is
 Pages are read one at a time under their latch, so while writers run the picture can be momentarily
 inconsistent between two nodes (fine for a display).
 
+### `GET /api/tree/path?index=NAME&key=VALUES`
+The pages a lookup of `key` visits, root first, leaf last (the dashboard animates them). `key` is 1 to n
+comma-separated values for the index's first columns; fewer values than columns search for the first key
+with that prefix. `found`: the key at `leaf_index` in the last page starts with those values.
+```json
+{"index":"users_id","key":"42","pages":[703,701],"leaf_index":41,"found":true}
+{"index":"users_city_age","key":"(pune, 30)","pages":[946,945,933],"leaf_index":22,"found":true}
+```
+400 for a value of the wrong type (`{"error":"'abc' is not an integer (column id)"}`), too long for its VARCHAR,
+or too many / no values; 404 for an unknown or invisible index.
+
 ### `GET /api/bufferpool`
 Every frame as `[frame, page, pin_count, dirty, kind]` (kind: `empty`, `db header`, `leaf`,
 `internal`, `heap`, `other`, or `busy` for a page being written at that instant), plus counters.
@@ -176,21 +187,43 @@ The current or last run. Poll it (or watch for `crash_lab` events) until `phase`
 ```
 `phase` is one of `idle`, `starting`, `running`, `recovering`, `done`, `failed`.
 
+## Load test
+
+A 5 s workload inside the server's engine (ADR 0035): 4 threads, each with its own SQL session.
+`read`: `SELECT name FROM users WHERE id = <random>`; `mixed`: the same plus 10% INSERTs into a private table,
+at most 1,000 per run. Latency is timed around each statement (parse, plan, execute, commit; not HTTP).
+Results of repeated runs: [bench/results/loadtest_2026-12-09.md](../bench/results/loadtest_2026-12-09.md).
+
+### `POST /api/loadtest?workload=read|mixed` (*token*)
+**202** `{"run":1}`. 409 `{"error":"a load test is already running"}` or while the 30 s cooldown lasts;
+400 `{"error":"workload must be 'read' or 'mixed'"}`; 503 if the server has no load test.
+
+### `GET /api/loadtest`
+The current or last run. `series` has one entry per 250 ms window:
+`[t_ms, ops_per_s, p50_us, p99_us, reads, writes]` (shortened to two windows here).
+```json
+{"run":1,"phase":"done","workload":"read","threads":4,"duration_ms":5000.387,
+ "series":[[250.0,11076.0,126.0,1806.0,2769,0],[500.0,9696.0,151.0,2154.0,2424,0], …],
+ "ops":53516,"writes":0,"errors":0,"ops_per_s":10702.371,"p50_us":163.0,"p99_us":2598.0,"max_us":21688.0,
+ "pool_hits":214595,"pool_misses":120,"error":""}
+```
+`phase` is one of `idle`, `running`, `done`, `failed` (then `error` says why).
+
 ## Errors
 
 | Status | When |
 |---|---|
 | 200 | Every query result, including SQL errors (`"ok": false`) |
-| 201 / 202 | Session created / crash-lab run started |
+| 201 / 202 | Session created / crash-lab or load-test run started |
 | 204 | CORS preflight (`OPTIONS`) |
-| 400 | Empty query body; a numeric parameter that is not a non-negative integer |
+| 400 | Empty query body; a numeric parameter that is not a non-negative integer; a bad tree-path key; an unknown load-test workload |
 | 401 | Missing, unknown or expired visitor token |
 | 404 | Unknown endpoint or index |
-| 409 | The visitor already has a query running; a crash-lab run is in progress or cooling down |
+| 409 | The visitor already has a query running; a crash-lab or load-test run is in progress or cooling down |
 | 413 | Request body over 16 KB |
 | 429 | Over the visitor's rate (10 requests/s, bursts of 20) or the per-IP session limit |
 | 500 | A bug: the message says what was thrown |
-| 503 | Too many event streams; no crash lab on this server |
+| 503 | Too many event streams; no crash lab or load test on this server |
 
 CORS: every response carries `Access-Control-Allow-Origin` set to the configured dashboard origin,
 and allows the `X-Visitor-Token` and `Content-Type` headers.
