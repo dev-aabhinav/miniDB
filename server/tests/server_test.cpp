@@ -192,6 +192,32 @@ TEST_F(ServerTest, LimitsBodySizeAndRate) {
 }
 
 
+// Behind a proxy the client's address is the LAST X-Forwarded-For entry
+// (the one the proxy appended): a client inventing earlier entries must not
+// escape the per-address session limit.
+TEST_F(ServerTest, ForwardedForCannotBeSpoofed) {
+    ApiOptions o;
+    o.trust_forwarded_for = true;
+    ApiServer proxied(db_.get(), visitors_.get(), lab_.get(), o);
+    int port = proxied.Bind("127.0.0.1", 0);
+    ASSERT_GT(port, 0);
+    std::thread serve([&] { proxied.Serve(); });
+    httplib::Client c("127.0.0.1", port);
+    int created = 0;
+    for (int i = 0; i < 15; ++i) {
+        std::string spoof = "10.9." + std::to_string(i) + ".1, 203.0.113.7";   // client part varies
+        auto r = c.Post("/api/session", {{"X-Forwarded-For", spoof}}, "", "text/plain");
+        ASSERT_TRUE(r);
+        created += r->status == 201;
+    }
+    EXPECT_EQ(created, 10);   // all counted against 203.0.113.7
+    // A different real client is not affected.
+    EXPECT_EQ(c.Post("/api/session", {{"X-Forwarded-For", "198.51.100.2"}}, "", "text/plain")->status, 201);
+    proxied.Stop();
+    serve.join();
+}
+
+
 TEST_F(ServerTest, IntrospectionEndpoints) {
     std::string token = NewToken();
     // 17-byte keys: 162 per leaf, so 300 keys are a root and 2 leaves.

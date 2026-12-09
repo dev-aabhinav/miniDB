@@ -208,7 +208,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 | `--host HOST` | `MINIDB_HOST` | `0.0.0.0` | Address to listen on |
 | `--port N` | `MINIDB_PORT` | `8080` | Port |
 | `--origin URL` | `MINIDB_ALLOWED_ORIGIN` | `*` | The dashboard's origin, for CORS |
-| `--behind-proxy` | `MINIDB_BEHIND_PROXY=1` | off | Take the client IP from `X-Forwarded-For` (only behind a trusted proxy) |
+| `--behind-proxy` | `MINIDB_BEHIND_PROXY=1` | off | Take the client IP from the **last** `X-Forwarded-For` entry, the one the proxy appended (only behind exactly one trusted proxy; earlier entries are client-supplied) |
 
 On first start the server creates the shared tables. `SIGTERM` or `SIGINT` stops it
 cleanly with a checkpoint. After `SIGKILL` or a power cut the next start runs recovery.

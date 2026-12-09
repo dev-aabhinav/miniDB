@@ -103,8 +103,15 @@ void ApiServer::Stop() {
 
 std::string ApiServer::ClientIp(const httplib::Request& req) const {
     if (options_.trust_forwarded_for && req.has_header("X-Forwarded-For")) {
+        // "<what the client sent>, ..., <what our proxy appended>". Only the
+        // LAST entry comes from the proxy we trust; everything before it is
+        // whatever the client chose to send. Taking the first entry would let
+        // anyone pick a new "address" per request and dodge per-IP limits.
         std::string f = req.get_header_value("X-Forwarded-For");
-        return f.substr(0, f.find(','));   // the first address is the client
+        std::size_t comma = f.rfind(',');
+        std::string last = comma == std::string::npos ? f : f.substr(comma + 1);
+        std::size_t b = last.find_first_not_of(' ');
+        return b == std::string::npos ? req.remote_addr : last.substr(b);
     }
     return req.remote_addr;
 }
