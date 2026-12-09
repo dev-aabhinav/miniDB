@@ -382,6 +382,13 @@ inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOp
                 result.error = "truncate failed";
                 break;
             }
+            // After a real power failure, whatever survived IS on the disk: a
+            // second failure cannot take it away. Without this, a child killed
+            // before it even opens the log leaves the old durable end in place,
+            // and the next cut could remove bytes this cut kept, e.g. the commit
+            // of an in-flight transaction that the check below then counted as
+            // done (seen once in 1,500 runs as "matches done - 1").
+            shared->durable_end.store(cut);
         }
 
         std::uint64_t done[kMaxCrashThreads];

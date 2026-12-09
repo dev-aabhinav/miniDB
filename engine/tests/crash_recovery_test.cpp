@@ -262,6 +262,7 @@ void RunBankCrashLoop(const std::string& prefix, int iterations, bool power_loss
             wal.close();
             std::uint64_t cut = size > durable ? std::uniform_int_distribution<std::uint64_t>(durable, size)(rng) : durable;
             ASSERT_EQ(::truncate((prefix + ".wal").c_str(), static_cast<off_t>(cut)), 0);
+            shared->durable_end.store(cut);   // what survived a power failure is on disk (see crash_workload.h)
         }
 
         CopyDatabaseFiles(prefix, verify);
@@ -445,6 +446,7 @@ void RunTableCrashLoop(const std::string& prefix, int iterations, bool power_los
             wal.close();
             std::uint64_t cut = size > durable ? std::uniform_int_distribution<std::uint64_t>(durable, size)(rng) : durable;
             ASSERT_EQ(::truncate((prefix + ".wal").c_str(), static_cast<off_t>(cut)), 0);
+            shared->durable_end.store(cut);   // what survived a power failure is on disk (see crash_workload.h)
         }
 
         CopyDatabaseFiles(prefix, verify);
