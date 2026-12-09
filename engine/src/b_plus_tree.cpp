@@ -876,6 +876,26 @@ PageGuard BPlusTree::FindLeaf(const char* lo, int* index) const {
 }
 
 
+BPlusTree::SearchPathResult BPlusTree::SearchPath(std::string_view key) const {
+    CheckKeySize(key);
+    SearchPathResult out;
+    PageGuard guard = FetchPageRead(bpm_, header_page_id_);
+    page_id_t pid = guard.As<TreeHeaderPage>()->root_page_id;
+    if (pid == kInvalidPageId) return out;
+    // Same descent as FindLeaf, remembering each page. Assigning the child's
+    // guard releases the parent's latch only after the child is latched.
+    guard = FetchPageRead(bpm_, pid);
+    out.pages.push_back(pid);
+    while (GetNodeType(guard.Data()) == NodeType::kInternal) {
+        pid = guard.As<InternalNode>()->ChildFor(key.data());
+        guard = FetchPageRead(bpm_, pid);
+        out.pages.push_back(pid);
+    }
+    out.leaf_index = guard.As<LeafNode>()->LowerBound(key.data());
+    return out;
+}
+
+
 BPlusTreeIterator BPlusTree::Begin(std::string_view lo_bytes) const {
     CheckKeySize(lo_bytes);
     int index = 0;

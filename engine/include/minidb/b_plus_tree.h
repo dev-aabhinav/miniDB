@@ -184,6 +184,16 @@ public:
     // write then latches pessimistically from the header page down).
     void SetOptimisticWrites(bool on) { optimistic_ = on; }
 
+    // The pages a lookup of `key` visits, root first, leaf last (for the
+    // dashboard's search animation), and the key's position in that leaf
+    // (where it is, or would be inserted). Read-crabs like Find. Empty if the
+    // tree is empty.
+    struct SearchPathResult {
+        std::vector<page_id_t> pages;
+        int leaf_index = 0;
+    };
+    SearchPathResult SearchPath(std::string_view key) const;
+
     // How many optimistic writes had to restart pessimistically.
     std::uint64_t OptimisticRetries() const { return optimistic_retries_.load(); }
 

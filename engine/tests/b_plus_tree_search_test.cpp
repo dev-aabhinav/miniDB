@@ -215,6 +215,31 @@ std::vector<KeyType> EvenKeys(int n) {
 }
 
 
+// The dashboard's search animation: the path goes root -> leaf, one page
+// per level, and ends at the leaf holding the key.
+TEST_F(BPlusTreeSearchTest, SearchPathGoesFromRootToTheKeysLeaf) {
+    DiskManager dm(path_);
+    BufferPoolManager bpm(64, &dm);
+    BPlusTree tree(&bpm);
+    BPlusTree* tree_ = &tree;
+    EXPECT_TRUE(tree_->SearchPath(EncodeInt64Key(5)).pages.empty());   // empty tree
+    for (std::int64_t k = 0; k < 20000; ++k) ASSERT_TRUE(tree_->Insert(k, k * 10));
+    for (std::int64_t k : {0, 7777, 19999, 25000}) {
+        BPlusTree::SearchPathResult r = tree_->SearchPath(EncodeInt64Key(k));
+        ASSERT_EQ(static_cast<int>(r.pages.size()), tree_->Height()) << k;
+        EXPECT_EQ(r.pages.front(), tree_->RootPageId());
+        PageGuard leaf = FetchPageRead(&bpm, r.pages.back());
+        const LeafNode* node = leaf.As<LeafNode>();
+        if (k < 20000) {
+            ASSERT_LT(r.leaf_index, node->Size());
+            EXPECT_EQ(node->KeyString(r.leaf_index), EncodeInt64Key(k));
+        } else {
+            EXPECT_EQ(r.leaf_index, node->Size());   // past the largest key: end of the last leaf
+        }
+    }
+}
+
+
 TEST_F(BPlusTreeSearchTest, EmptyTree) {
     DiskManager dm(path_);
     BufferPoolManager bpm(8, &dm);
