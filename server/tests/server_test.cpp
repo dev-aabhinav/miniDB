@@ -17,6 +17,7 @@
 #include "minidb_server/api.h"
 #include "minidb_server/crash_lab.h"
 #include "minidb_server/json.h"
+#include "minidb_server/load_test.h"
 #include "minidb_server/seed.h"
 #include "minidb_server/visitors.h"
 
@@ -57,7 +58,12 @@ protected:
         ApiOptions api;
         api.max_event_streams = 2;
         api.event_interval = std::chrono::milliseconds(50);
-        api_ = std::make_unique<ApiServer>(db_.get(), visitors_.get(), lab_.get(), api);
+        LoadTestOptions lt;
+        lt.duration = std::chrono::milliseconds(1000);
+        lt.cooldown = std::chrono::seconds(1);
+        lt.max_inserts = 50;
+        load_test_ = std::make_unique<LoadTest>(db_.get(), lt);
+        api_ = std::make_unique<ApiServer>(db_.get(), visitors_.get(), lab_.get(), load_test_.get(), api);
         port_ = api_->Bind("127.0.0.1", 0);
         ASSERT_GT(port_, 0);
         serve_ = std::thread([this] { api_->Serve(); });
@@ -67,6 +73,7 @@ protected:
         serve_.join();
         lab_.reset();
         api_.reset();
+        load_test_.reset();
         visitors_.reset();
         db_.reset();
         crashtest::RemoveDatabaseFiles(prefix_);
@@ -92,6 +99,7 @@ protected:
     std::unique_ptr<Database> db_;
     std::unique_ptr<VisitorManager> visitors_;
     std::unique_ptr<CrashLab> lab_;
+    std::unique_ptr<LoadTest> load_test_;
     std::unique_ptr<ApiServer> api_;
     std::thread serve_;
     int port_ = 0;
@@ -198,7 +206,7 @@ TEST_F(ServerTest, LimitsBodySizeAndRate) {
 TEST_F(ServerTest, ForwardedForCannotBeSpoofed) {
     ApiOptions o;
     o.trust_forwarded_for = true;
-    ApiServer proxied(db_.get(), visitors_.get(), lab_.get(), o);
+    ApiServer proxied(db_.get(), visitors_.get(), lab_.get(), nullptr, o);
     int port = proxied.Bind("127.0.0.1", 0);
     ASSERT_GT(port, 0);
     std::thread serve([&] { proxied.Serve(); });
@@ -356,6 +364,63 @@ TEST_F(ServerTest, RateLimiterForgetsOldAddresses) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     vm.Sweep();
     EXPECT_EQ(vm.TrackedAddresses(), 0u);
+}
+
+
+// The search path of the tree view: root to leaf, found or not, prefixes of
+// composite keys, bad keys refused.
+TEST_F(ServerTest, TreeSearchPath) {
+    auto r = Client().Get("/api/tree/path?index=users_id&key=42");
+    ASSERT_EQ(r->status, 200) << r->body;
+    EXPECT_TRUE(Has(r->body, "\"found\":true")) << r->body;
+    EXPECT_TRUE(Has(r->body, "\"key\":\"42\""));
+    auto tree = Client().Get("/api/tree?index=users_id&max_nodes=1")->body;   // the root first
+    std::string root = tree.substr(tree.find("\"page\":") + 7);
+    root = root.substr(0, root.find(','));
+    EXPECT_TRUE(Has(r->body, "\"pages\":[" + root + ",")) << r->body << " root " << root;
+    EXPECT_TRUE(Has(Client().Get("/api/tree/path?index=users_id&key=999999")->body, "\"found\":false"));
+    EXPECT_TRUE(Has(Client().Get("/api/tree/path?index=users_city_age&key=pune")->body, "\"found\":true"));
+    EXPECT_TRUE(Has(Client().Get("/api/tree/path?index=users_city_age&key=pune,%2030")->body, "\"key\":\"(pune, 30)\""));
+    EXPECT_EQ(Client().Get("/api/tree/path?index=users_id&key=abc")->status, 400);
+    EXPECT_EQ(Client().Get("/api/tree/path?index=users_id&key=1,2")->status, 400);
+    EXPECT_EQ(Client().Get("/api/tree/path?index=users_id&key=")->status, 400);
+    EXPECT_EQ(Client().Get("/api/tree/path?index=nope&key=1")->status, 404);
+}
+
+
+// A load test runs in the server's engine, records windows of throughput and
+// latency, and leaves nothing visible to visitors.
+TEST_F(ServerTest, LoadTestRunsMeasuresAndCoolsDown) {
+    std::string token = NewToken();
+    auto post = [&](const std::string& path) {
+        return Client().Post(path, {{"X-Visitor-Token", token}}, "", "text/plain");
+    };
+    EXPECT_EQ(post("/api/loadtest?workload=nope")->status, 400);
+    EXPECT_EQ(Client().Post("/api/loadtest", "", "text/plain")->status, 401);
+    ASSERT_EQ(post("/api/loadtest?workload=mixed")->status, 202);
+    EXPECT_EQ(post("/api/loadtest?workload=read")->status, 409);   // one at a time
+    load_test_->Wait();
+    LoadTest::Status st = load_test_->GetStatus();
+    EXPECT_EQ(st.phase, LoadTest::Phase::kDone) << st.error;
+    EXPECT_GT(st.ops, 0);
+    EXPECT_EQ(st.errors, 0);
+    EXPECT_GT(st.writes, 0);
+    EXPECT_LE(st.writes, 50);   // max_inserts
+    EXPECT_EQ(st.series.size(), 4u);   // 1 s in 250 ms windows
+    EXPECT_GT(st.p99_us, 0);
+    EXPECT_GE(st.p99_us, st.p50_us);
+    auto body = Client().Get("/api/loadtest")->body;
+    EXPECT_TRUE(Has(body, "\"phase\":\"done\"")) << body;
+    EXPECT_TRUE(Has(body, "\"series\":[[250.000,"));
+    // Its private table is invisible to visitors.
+    EXPECT_FALSE(Has(Client().Get("/api/tables", {{"X-Visitor-Token", token}})->body, "v_lt"));
+    EXPECT_TRUE(Has(Query(token, "SELECT COUNT(*) FROM v_lt_items")->body, "no table"));
+    EXPECT_EQ(post("/api/loadtest")->status, 409);   // cooling down
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    ASSERT_EQ(post("/api/loadtest")->status, 202);
+    load_test_->Wait();
+    EXPECT_EQ(load_test_->GetStatus().workload, "read");
+    EXPECT_EQ(load_test_->GetStatus().writes, 0);
 }
 
 

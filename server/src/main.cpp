@@ -104,7 +104,8 @@ int Run(int argc, char** argv) {
     lab_options.worker_path = SelfDir() + "/minidb_crashlab";
     lab_options.db_prefix = data + "/crashlab";
     server::CrashLab lab(lab_options, db.Events());
-    server::ApiServer server(&db, &visitors, &lab, api);
+    server::LoadTest load_test(&db);
+    server::ApiServer server(&db, &visitors, &lab, &load_test, api);
     if (server.Bind(host, port) < 0) {
         std::fprintf(stderr, "miniDB: cannot listen on %s:%d\n", host.c_str(), port);
         return 1;
@@ -124,6 +125,7 @@ int Run(int argc, char** argv) {
     if (!signalled) ::kill(::getpid(), SIGTERM);   // Serve() ended on its own: wake the watcher
     watcher.join();
     lab.Wait();
+    load_test.Wait();
     std::printf("miniDB: stopped; closing the database (checkpoint)\n");
     return 0;   // ~Database checkpoints
 }

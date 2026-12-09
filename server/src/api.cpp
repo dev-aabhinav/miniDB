@@ -72,8 +72,9 @@ std::string RenderValues(const std::vector<Value>& values) {
 }  // namespace
 
 
-ApiServer::ApiServer(Database* db, VisitorManager* visitors, CrashLab* crash_lab, ApiOptions options)
-    : db_(db), visitors_(visitors), crash_lab_(crash_lab), options_(std::move(options)),
+ApiServer::ApiServer(Database* db, VisitorManager* visitors, CrashLab* crash_lab, LoadTest* load_test,
+                     ApiOptions options)
+    : db_(db), visitors_(visitors), crash_lab_(crash_lab), load_test_(load_test), options_(std::move(options)),
       http_(std::make_unique<httplib::Server>()) {
     int threads = options_.threads;
     http_->new_task_queue = [threads] { return new httplib::ThreadPool(static_cast<std::size_t>(threads)); };
@@ -131,6 +132,20 @@ std::shared_ptr<Visitor> ApiServer::Authorize(const httplib::Request& req, httpl
     }
     v->Touch();
     return v;
+}
+
+
+IndexInfo* ApiServer::VisibleIndex(const httplib::Request& req, const std::string& name) const {
+    // The visitor's own index of that name first, then a shared one. Other
+    // visitors' indexes (and the load test's) are never visible.
+    std::string prefix;
+    if (std::shared_ptr<Visitor> v = visitors_->Find(req.get_header_value("X-Visitor-Token"))) prefix = v->prefix;
+    IndexInfo* index = prefix.empty() ? nullptr : db_->Catalog()->GetIndex(prefix + name);
+    if (index == nullptr && !VisitorManager::IsVisitorTable(name)) index = db_->Catalog()->GetIndex(name);
+    if (index == nullptr || (VisitorManager::IsVisitorTable(index->name) && index->name.rfind(prefix, 0) != 0)) {
+        return nullptr;
+    }
+    return index;
 }
 
 
@@ -354,11 +369,8 @@ void ApiServer::Routes() {
             return;
         }
         std::size_t max_nodes = static_cast<std::size_t>(std::min<std::uint64_t>(1000, *max_param));
-        std::string prefix;
-        if (std::shared_ptr<Visitor> v = visitors_->Find(req.get_header_value("X-Visitor-Token"))) prefix = v->prefix;
-        IndexInfo* index = prefix.empty() ? nullptr : db_->Catalog()->GetIndex(prefix + name);
-        if (index == nullptr && !VisitorManager::IsVisitorTable(name)) index = db_->Catalog()->GetIndex(name);
-        if (index == nullptr || (VisitorManager::IsVisitorTable(index->name) && index->name.rfind(prefix, 0) != 0)) {
+        IndexInfo* index = VisibleIndex(req, name);
+        if (index == nullptr) {
             SendError(res, 404, "no index '" + name + "'");
             return;
         }
@@ -534,6 +546,140 @@ void ApiServer::Routes() {
                 return sink.write(msg.data(), msg.size());
             },
             [this](bool) { open_streams_.fetch_sub(1); });   // the stream ended, however it ended
+    });
+
+    // The pages a lookup visits, for the tree view's search animation.
+    // key = values of the index's first columns, comma-separated ("42" or
+    // "pune,30"); fewer values than columns = the first key with that prefix.
+    s.Get("/api/tree/path", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string name = req.get_param_value("index");
+        IndexInfo* index = VisibleIndex(req, name);
+        if (index == nullptr) {
+            SendError(res, 404, "no index '" + name + "'");
+            return;
+        }
+        std::vector<std::string> parts;
+        std::string key = req.get_param_value("key");
+        for (std::size_t from = 0;;) {
+            std::size_t comma = key.find(',', from);
+            parts.push_back(key.substr(from, comma == std::string::npos ? std::string::npos : comma - from));
+            if (comma == std::string::npos) break;
+            from = comma + 1;
+        }
+        if (key.empty() || parts.size() > index->columns.size()) {
+            SendError(res, 400, "key must be 1 to " + std::to_string(index->columns.size()) +
+                                    " comma-separated values for (" + index->ColumnList() + ")");
+            return;
+        }
+        std::vector<Value> values;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Column& col = index->table->schema.At(index->columns[i]);
+            std::string v = parts[i];
+            v.erase(0, v.find_first_not_of(' '));
+            v.erase(v.find_last_not_of(' ') + 1);
+            if (col.type == TypeId::kInteger) {
+                bool neg = !v.empty() && v[0] == '-';
+                std::string digits = neg ? v.substr(1) : v;
+                if (digits.empty() || digits.size() > 18 || digits.find_first_not_of("0123456789") != std::string::npos) {
+                    SendError(res, 400, "'" + v + "' is not an integer (column " + col.name + ")");
+                    return;
+                }
+                values.push_back(Value::Integer(std::stoll(v)));
+            } else {
+                if (v.size() > col.length) {
+                    SendError(res, 400, "'" + v + "' is longer than " + col.TypeName() + " (column " + col.name + ")");
+                    return;
+                }
+                values.push_back(Value::Varchar(v));
+            }
+        }
+        BPlusTree::SearchPathResult path = index->tree->SearchPath(index->codec.LowerBound(values));
+        JsonWriter w;
+        w.BeginObject();
+        w.Key("index"); w.String(name);
+        w.Key("key"); w.String(RenderValues(values));
+        w.Key("pages");
+        w.BeginArray();
+        for (page_id_t p : path.pages) w.Int(p);
+        w.EndArray();
+        w.Key("leaf_index"); w.Int(path.leaf_index);
+        // Found: the key at that position starts with the searched values.
+        bool found = false;
+        if (!path.pages.empty()) {
+            PageGuard leaf = FetchPageRead(db_->Bpm(), path.pages.back());
+            const LeafNode* node = leaf.As<LeafNode>();
+            if (path.leaf_index < node->Size()) {
+                std::vector<Value> at = index->codec.Decode(node->KeyString(path.leaf_index)).values;
+                found = std::equal(values.begin(), values.end(), at.begin());
+            }
+        }
+        w.Key("found"); w.Bool(found);
+        w.EndObject();
+        SendJson(res, 200, w.Str());
+    });
+
+    s.Post("/api/loadtest", [this](const httplib::Request& req, httplib::Response& res) {
+        std::shared_ptr<Visitor> v = Authorize(req, res);
+        if (!v) return;
+        if (load_test_ == nullptr) {
+            SendError(res, 503, "the load test is not available on this server");
+            return;
+        }
+        std::string workload = req.has_param("workload") ? req.get_param_value("workload") : "read";
+        if (!LoadTest::ValidWorkload(workload)) {
+            SendError(res, 400, "workload must be 'read' or 'mixed'");
+            return;
+        }
+        std::string reason;
+        if (!load_test_->Start(workload, &reason)) {
+            SendError(res, 409, reason);
+            return;
+        }
+        JsonWriter w;
+        w.BeginObject();
+        w.Key("run"); w.Int(load_test_->GetStatus().run);
+        w.EndObject();
+        SendJson(res, 202, w.Str());
+    });
+
+    s.Get("/api/loadtest", [this](const httplib::Request&, httplib::Response& res) {
+        if (load_test_ == nullptr) {
+            SendError(res, 503, "the load test is not available on this server");
+            return;
+        }
+        LoadTest::Status st = load_test_->GetStatus();
+        JsonWriter w;
+        w.BeginObject();
+        w.Key("run"); w.Int(st.run);
+        w.Key("phase"); w.String(LoadTest::ToString(st.phase));
+        w.Key("workload"); w.String(st.workload);
+        w.Key("threads"); w.Int(st.threads);
+        w.Key("duration_ms"); w.Double(st.duration_ms);
+        w.Key("series");   // [t_ms, ops_per_s, p50_us, p99_us, reads, writes] per window
+        w.BeginArray();
+        for (const LoadTest::Window& x : st.series) {
+            w.BeginArray();
+            w.Double(x.t_ms);
+            w.Double(x.ops_per_s);
+            w.Double(x.p50_us);
+            w.Double(x.p99_us);
+            w.Int(x.reads);
+            w.Int(x.writes);
+            w.EndArray();
+        }
+        w.EndArray();
+        w.Key("ops"); w.Int(st.ops);
+        w.Key("writes"); w.Int(st.writes);
+        w.Key("errors"); w.Int(st.errors);
+        w.Key("ops_per_s"); w.Double(st.ops_per_s);
+        w.Key("p50_us"); w.Double(st.p50_us);
+        w.Key("p99_us"); w.Double(st.p99_us);
+        w.Key("max_us"); w.Double(st.max_us);
+        w.Key("pool_hits"); w.Uint(st.pool_hits);
+        w.Key("pool_misses"); w.Uint(st.pool_misses);
+        w.Key("error"); w.String(st.error);
+        w.EndObject();
+        SendJson(res, 200, w.Str());
     });
 
     s.Post("/api/crashlab/run", [this](const httplib::Request& req, httplib::Response& res) {

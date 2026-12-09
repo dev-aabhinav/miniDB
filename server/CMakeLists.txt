@@ -21,6 +21,7 @@ add_library(minidb_server_lib STATIC
     src/visitors.cpp
     src/seed.cpp
     src/crash_lab.cpp
+    src/load_test.cpp
     src/api.cpp
 )
 target_include_directories(minidb_server_lib PUBLIC include)

@@ -7,12 +7,15 @@
 //   POST /api/query                   body = one SQL statement (text) -> result / error
 //   GET  /api/tables                  shared tables + the visitor's own, with columns, indexes, rows
 //   GET  /api/tree?index=NAME         the nodes of a B+ tree index (breadth-first, capped)
+//   GET  /api/tree/path?index=&key=   the pages a lookup of `key` visits, root to leaf
 //   GET  /api/bufferpool              every frame: page, pins, dirty, page kind; hit/miss counters
 //   GET  /api/wal?limit=N             the last log records, described
 //   GET  /api/metrics                 all counters
 //   GET  /api/events                  Server-Sent Events: a batch every 250 ms (counters + new events)
 //   POST /api/crashlab/run            start a crash test (needs a visitor token)
 //   GET  /api/crashlab                the current / last crash test
+//   POST /api/loadtest?workload=      start a load test, read | mixed (needs a visitor token)
+//   GET  /api/loadtest                the current / last load test
 //
 // Rules enforced here: request bodies of at most 16 KB (413), a valid
 // visitor token where needed (401), each visitor's rate limit (429), one
@@ -30,6 +33,7 @@
 
 #include "minidb/database.h"
 #include "minidb_server/crash_lab.h"
+#include "minidb_server/load_test.h"
 #include "minidb_server/visitors.h"
 
 namespace httplib {
@@ -52,7 +56,8 @@ struct ApiOptions {
 
 class ApiServer {
 public:
-    ApiServer(Database* db, VisitorManager* visitors, CrashLab* crash_lab, ApiOptions options = {});
+    ApiServer(Database* db, VisitorManager* visitors, CrashLab* crash_lab, LoadTest* load_test,
+              ApiOptions options = {});
     ~ApiServer();
 
     ApiServer(const ApiServer&) = delete;
@@ -72,10 +77,13 @@ private:
     // The request's visitor, or nullptr after writing the error response.
     std::shared_ptr<Visitor> Authorize(const httplib::Request& req, httplib::Response& res);
     std::string MetricsJson() const;
+    // An index this request may see (its visitor's own, or shared), or nullptr.
+    IndexInfo* VisibleIndex(const httplib::Request& req, const std::string& name) const;
 
     Database* db_;
     VisitorManager* visitors_;
     CrashLab* crash_lab_;
+    LoadTest* load_test_;   // may be null (no load test endpoint)
     ApiOptions options_;
     std::unique_ptr<httplib::Server> http_;
     std::atomic<int> open_streams_{0};
