@@ -173,6 +173,7 @@ lsn_t LogManager::AppendLocked(LogRecord& record, Transaction* txn) {
         SerializeLogRecord(record, &buffer_);
 
         next_lsn_.store(record.lsn + record.size);
+        recent_[recent_next_++ % recent_.size()] = record.lsn;
         ++num_records_;
         bytes_appended_ += record.size;
     }
@@ -206,6 +207,7 @@ void LogManager::Sync() {
         durable_observer_(written_end_);
     }
     durable_end_.store(written_end_);
+    if (events_ != nullptr) events_->Publish(EventType::kLogFlush, static_cast<std::int64_t>(written_end_));
 }
 
 
@@ -289,6 +291,16 @@ void LogManager::TruncateTo(lsn_t end) {
     next_lsn_.store(end);
     written_end_ = end;
     Sync();
+}
+
+std::vector<lsn_t> LogManager::RecentLsns() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<lsn_t> out;
+    for (std::size_t i = 0; i < recent_.size(); ++i) {
+        lsn_t lsn = recent_[(recent_next_ + i) % recent_.size()];
+        if (lsn != kInvalidLsn && lsn < next_lsn_.load()) out.push_back(lsn);
+    }
+    return out;
 }
 
 }  // namespace minidb

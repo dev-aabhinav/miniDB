@@ -36,6 +36,7 @@ void TransactionManager::Commit(Transaction* txn) {
     if (locks_ != nullptr) {
         locks_->ReleaseAll(txn);
     }
+    if (events_ != nullptr) events_->Publish(EventType::kTxnCommit, static_cast<std::int64_t>(txn->id));
     txn->state = TransactionState::kCommitted;
     std::lock_guard<std::mutex> lock(mu_);
     active_.erase(txn->id);   // destroys *txn
@@ -66,6 +67,7 @@ void TransactionManager::FinishRollback(Transaction* txn) {
     if (locks_ != nullptr) {
         locks_->ReleaseAll(txn);
     }
+    if (events_ != nullptr) events_->Publish(EventType::kTxnAbort, static_cast<std::int64_t>(txn->id));
     txn->state = TransactionState::kAborted;
     std::lock_guard<std::mutex> lock(mu_);
     active_.erase(txn->id);

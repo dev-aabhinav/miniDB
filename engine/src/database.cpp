@@ -104,6 +104,12 @@ Database::Database(const std::string& prefix, DatabaseOptions options) : prefix_
     }
     locks_ = std::make_unique<LockManager>(options.deadlock_detection_interval);
     txns_ = std::make_unique<TransactionManager>(log_.get(), bpm_.get(), locks_.get());
+    // Events from here on (recovery's own page traffic is not shown live;
+    // its summary is in LastRecovery()).
+    bpm_->SetEventLog(&events_);
+    log_->SetEventLog(&events_);
+    locks_->SetEventLog(&events_);
+    txns_->SetEventLog(&events_);
     txns_->SetNextTxnId(next_txn_id_after_recovery_);
 
     // Open the catalog (page 0), creating it in a new database.
@@ -151,6 +157,7 @@ lsn_t Database::Checkpoint() {
 
     // 4. Only now, with the checkpoint record durable, publish it.
     WriteMasterRecord(prefix_ + ".master", lsn);
+    events_.Publish(EventType::kCheckpoint, static_cast<std::int64_t>(lsn));
     return lsn;
 }
 

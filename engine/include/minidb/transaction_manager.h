@@ -8,6 +8,7 @@
 
 #include "minidb/buffer_pool_manager.h"
 #include "minidb/config.h"
+#include "minidb/events.h"
 #include "minidb/lock_manager.h"
 #include "minidb/log_manager.h"
 #include "minidb/transaction.h"
@@ -43,6 +44,8 @@ public:
     // the keys this transaction wrote.
     void Abort(Transaction* txn);
 
+    void SetEventLog(EventLog* events) { events_ = events; }
+
     // True while the transaction is running or rolling back; false once its
     // COMMIT is durable or its rollback finished (it has left the table), or
     // if it never existed. The table heap reclaims a tombstone only when its
@@ -77,6 +80,7 @@ private:
     LogManager* log_;
     BufferPoolManager* bpm_;
     LockManager* locks_;
+    EventLog* events_ = nullptr;
     mutable std::mutex mu_;   // mutable: locked in const getters too
     txn_id_t next_txn_id_ = 1;
     std::map<txn_id_t, std::unique_ptr<Transaction>> active_;

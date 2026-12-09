@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "minidb/config.h"
+#include "minidb/events.h"
 #include "minidb/disk_manager.h"
 #include "minidb/log_manager.h"
 #include "minidb/replacer.h"
@@ -112,6 +113,23 @@ public:
     // Hit/miss counters, used later to measure buffer-pool hit rate.
     std::uint64_t Hits() const { return hits_.load(); }
     std::uint64_t Misses() const { return misses_.load(); }
+    std::uint64_t Evictions() const { return evictions_.load(); }
+    std::uint64_t PagesWritten() const { return pages_written_.load(); }
+
+    // Dashboard (M7): where evictions, write-backs and tree changes are
+    // published. nullptr (the default) = no events.
+    void SetEventLog(EventLog* events) { events_ = events; }
+    EventLog* Events() const { return events_; }
+
+    // One frame's state, for the dashboard's buffer pool view.
+    struct FrameInfo {
+        frame_id_t frame;
+        page_id_t page_id;   // kInvalidPageId: empty frame
+        int pin_count;
+        bool dirty;
+        std::int32_t page_type;   // first 4 bytes after the page LSN (tree node / heap page type)
+    };
+    std::vector<FrameInfo> Snapshot();
 
 private:
     // Returns a frame to load a new page into: from the free list,
@@ -140,6 +158,9 @@ private:
     std::atomic<std::uint64_t> hits_{0};
     std::atomic<std::uint64_t> misses_{0};
     std::atomic<std::uint64_t> wal_forced_flushes_{0};
+    std::atomic<std::uint64_t> evictions_{0};
+    std::atomic<std::uint64_t> pages_written_{0};
+    EventLog* events_ = nullptr;
 };
 
 }  // namespace minidb

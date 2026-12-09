@@ -272,6 +272,12 @@ private:
     // operation started. No-op without a log manager.
     void LogOperationEnd(Transaction* txn, OpKind op, const char* key, ValueType value, lsn_t undo_next);
 
+    // Tells the dashboard's event log (if the pool has one) about a split,
+    // merge or root change.
+    void Publish(EventType type, std::int64_t a, std::int64_t b = 0, const char* detail = "") const {
+        if (EventLog* e = bpm_->Events()) e->Publish(type, a, b, detail);
+    }
+
     int LeafMinSize() const { return (leaf_max_size_ + 1) / 2; }          // ceil(max / 2)
     int InternalMinSize() const { return (internal_max_size_ + 1) / 2; }  // ceil(max / 2)
 

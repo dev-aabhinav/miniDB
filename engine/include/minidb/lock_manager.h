@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "minidb/events.h"
 #include "minidb/lock_types.h"
 #include "minidb/transaction.h"
 
@@ -51,6 +52,9 @@ public:
     // detection_interval == 0: no background thread (tests call
     // RunDeadlockDetection() themselves, deterministically).
     explicit LockManager(std::chrono::milliseconds detection_interval = std::chrono::milliseconds(20));
+
+    // Dashboard (M7): publish lock waits and deadlock victims here.
+    void SetEventLog(EventLog* events) { events_ = events; }
 
     // Stops the detector thread.
     ~LockManager();
@@ -115,6 +119,7 @@ private:
 
     std::atomic<std::uint64_t> num_waits_{0};
     std::atomic<std::uint64_t> num_deadlocks_{0};
+    EventLog* events_ = nullptr;
 };
 
 }  // namespace minidb

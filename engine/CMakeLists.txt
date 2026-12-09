@@ -29,6 +29,7 @@ add_library(minidb_engine
     src/sql/executor.cpp
     src/sql/planner.cpp
     src/sql/session.cpp
+    src/events.cpp
 )
 
 # The lock manager runs a deadlock-detector thread.
@@ -62,6 +63,7 @@ if(MINIDB_BUILD_TESTS)
         tests/sql_parser_test.cpp
         tests/sql_test.cpp
         tests/sql_differential_test.cpp
+        tests/events_test.cpp
     )
     # The concurrency tests start threads.
     target_link_libraries(unit_tests PRIVATE Threads::Threads)

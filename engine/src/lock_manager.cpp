@@ -98,6 +98,9 @@ void LockManager::Lock(Transaction* txn, const ResourceId& resource, LockMode mo
     auto ready = [&] { return upgrade ? CanUpgrade(q, it) : CanGrant(q, it); };
     if (!ready()) {
         ++num_waits_;
+        if (events_ != nullptr) {
+            events_->Publish(EventType::kLockWait, static_cast<std::int64_t>(txn->id), 0, resource.ToString());
+        }
         while (!ready()) {
             if (txn->deadlock_victim.load()) {
                 // Withdraw the request (or the upgrade) and let others re-check.
@@ -248,6 +251,7 @@ int LockManager::RunDeadlockDetection() {
         txns[victim]->deadlock_victim.store(true);
         ++victims;
         ++num_deadlocks_;
+        if (events_ != nullptr) events_->Publish(EventType::kDeadlock, static_cast<std::int64_t>(victim));
         // Wake the victim so it notices. (A cycle member is always waiting,
         // so it is in waiting_in.)
         if (auto w = waiting_in.find(victim); w != waiting_in.end()) {

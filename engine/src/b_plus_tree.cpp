@@ -375,6 +375,7 @@ bool BPlusTree::InsertPessimistic(const char* key, ValueType value, WriteContext
     // and it also stays in the leaf (leaves must hold every key).
     std::string separator = right->KeyString(0);
     page_id_t left_pid = leaf_guard.PageId();
+    Publish(EventType::kSplit, left_pid, right_pid, "leaf");
 
     // The leaf is done; ctx.path must now hold only its ancestors.
     ctx.kept.push_back(std::move(ctx.path.back()));
@@ -405,6 +406,7 @@ void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, const std::s
         root->InsertAt(1, separator.data(), right);
 
         SetRootPageId(ctx.header, root_pid, ctx.txn);
+        Publish(EventType::kNewRoot, root_pid);
         return;
     }
 
@@ -465,6 +467,7 @@ void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, const std::s
     }
 
     page_id_t parent_pid = guard.PageId();
+    Publish(EventType::kSplit, parent_pid, new_pid, "internal");
     ctx.kept.push_back(std::move(ctx.path.back()));
     ctx.path.pop_back();
 
@@ -598,6 +601,7 @@ bool BPlusTree::RemovePessimistic(const char* key, WriteContext& ctx, ValueType*
                 // A root with a single child is useless: that child becomes
                 // the root and the tree gets one level shorter.
                 SetRootPageId(ctx.header, node_guard.As<InternalNode>()->ChildAt(0), ctx.txn);
+                Publish(EventType::kRootCollapse, node_guard.As<InternalNode>()->ChildAt(0));
                 ctx.to_free.push_back(node_guard.PageId());
             }
             ctx.kept.push_back(std::move(ctx.path.back()));
@@ -689,6 +693,7 @@ bool BPlusTree::FixLeafUnderflow(PageGuard& parent, int index, PageGuard node_in
 
             p->RemoveAt(index + 1);
             ctx.to_free.push_back(rg.PageId());
+            Publish(EventType::kMerge, node.PageId(), rg.PageId(), "leaf");
             return true;
         }
         // else: right sibling released here, unchanged; merge with the left one.
@@ -705,6 +710,7 @@ bool BPlusTree::FixLeafUnderflow(PageGuard& parent, int index, PageGuard node_in
 
     p->RemoveAt(index);
     ctx.to_free.push_back(node.PageId());
+    Publish(EventType::kMerge, lg.PageId(), node.PageId(), "leaf");
     return true;
 }
 
@@ -770,6 +776,7 @@ bool BPlusTree::FixInternalUnderflow(PageGuard& parent, int index, PageGuard nod
 
             p->RemoveAt(index + 1);
             ctx.to_free.push_back(rg.PageId());
+            Publish(EventType::kMerge, node_guard.PageId(), rg.PageId(), "internal");
             return true;
         }
     }
@@ -786,6 +793,7 @@ bool BPlusTree::FixInternalUnderflow(PageGuard& parent, int index, PageGuard nod
 
     p->RemoveAt(index);
     ctx.to_free.push_back(node_guard.PageId());
+    Publish(EventType::kMerge, lg.PageId(), node_guard.PageId(), "internal");
     return true;
 }
 

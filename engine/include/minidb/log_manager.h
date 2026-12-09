@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "minidb/config.h"
+#include "minidb/events.h"
 #include "minidb/log_record.h"
 #include "minidb/transaction.h"
 
@@ -107,6 +108,11 @@ public:
 
     // Counters for benchmarks and the dashboard.
     std::uint64_t NumRecords() const { return num_records_.load(); }
+    // LSNs of the last (up to) 64 records appended, oldest first, for the
+    // dashboard's "log tail" view (read them with ReadRecord).
+    std::vector<lsn_t> RecentLsns() const;
+
+    void SetEventLog(EventLog* events) { events_ = events; }
     std::uint64_t NumFsyncs() const { return num_fsyncs_.load(); }
     std::uint64_t BytesAppended() const { return bytes_appended_.load(); }
 
@@ -123,7 +129,7 @@ private:
     std::string path_;
     int fd_ = -1;
 
-    std::mutex mu_;
+    mutable std::mutex mu_;   // mutable: const readers (RecentLsns) lock it too
 
     std::vector<char> buffer_;          // bytes [written_end_, next_lsn_)
     // Changed only under mu_; atomic so that NextLsn()/DurableEnd() can be
@@ -138,6 +144,9 @@ private:
 
     std::atomic<std::uint64_t> num_records_{0};
     std::atomic<std::uint64_t> num_fsyncs_{0};
+    EventLog* events_ = nullptr;
+    std::vector<lsn_t> recent_ = std::vector<lsn_t>(64, kInvalidLsn);   // ring, under mu_
+    std::size_t recent_next_ = 0;
     std::atomic<std::uint64_t> bytes_appended_{0};
 };
 

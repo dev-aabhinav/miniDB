@@ -72,6 +72,9 @@ public:
     LockManager* Locks() { return locks_.get(); }
     // Tables and indexes (M5). Created with the database (page 0).
     minidb::Catalog* Catalog() { return catalog_.get(); }
+    // Engine events for the live dashboard (M7).
+    EventLog* Events() { return &events_; }
+
     // Table statistics for the SQL planner (M6), shared by all sessions.
     sql::StatsManager* Stats() { return &stats_; }
 
@@ -87,6 +90,7 @@ public:
 
 private:
     std::string prefix_;
+    EventLog events_;   // first: every component below may point to it
 
     // Declaration order = construction order; destruction runs in REVERSE.
     // The buffer pool must be destroyed (it flushes dirty pages, which needs

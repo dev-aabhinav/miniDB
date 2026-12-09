@@ -65,6 +65,8 @@ void BufferPoolManager::WriteBack(const Page& page) {
         log_manager_->FlushUntil(page_lsn);
     }
     disk_manager_->WritePage(page.page_id_, page.data_);
+    ++pages_written_;
+    if (events_ != nullptr) events_->Publish(EventType::kPageWrite, page.page_id_);
 }
 
 
@@ -92,6 +94,8 @@ frame_id_t BufferPoolManager::GetFreeFrame() {
     }
 
     page_table_.erase(old.page_id_);
+    ++evictions_;
+    if (events_ != nullptr) events_->Publish(EventType::kEvict, old.page_id_, f);
 
     old.page_id_ = kInvalidPageId;
     old.pin_count_ = 0;
@@ -246,6 +250,23 @@ bool BufferPoolManager::DeletePage(page_id_t page_id) {
     free_list_.push_back(f);
 
     return true;
+}
+
+std::vector<BufferPoolManager::FrameInfo> BufferPoolManager::Snapshot() {
+    std::lock_guard<std::mutex> lock(latch_);
+    std::vector<FrameInfo> out;
+    out.reserve(pages_.size());
+    for (std::size_t f = 0; f < pages_.size(); ++f) {
+        const Page& p = pages_[f];
+        std::int32_t type = 0;
+        if (p.page_id_ != kInvalidPageId) {
+            // Reading the page type without the page latch: a frame being
+            // written may show a stale type for one snapshot. Display only.
+            std::memcpy(&type, p.data_ + kPageHeaderSize, sizeof(type));
+        }
+        out.push_back(FrameInfo{static_cast<frame_id_t>(f), p.page_id_, p.pin_count_, p.is_dirty_, type});
+    }
+    return out;
 }
 
 }  // namespace minidb
