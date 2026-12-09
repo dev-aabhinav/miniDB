@@ -145,7 +145,8 @@ Each event is `[seq, time_ms, type, a, b, detail]`, `time_ms` in milliseconds si
 
 - The server keeps the last 4,096 events. `missed` counts events that were dropped before this viewer
   read them (a burst larger than the buffer). Counters in `metrics` are always exact.
-- To resume after a reconnect, pass the last `seq` you received as `since`.
+- To resume after a reconnect, pass the last `seq` you received as `since`. A `since` beyond the newest
+  event (the server restarted, numbering began again) is treated as "from now".
 - At most 32 streams are open at once (503 beyond that). Each one occupies a server thread (ADR 0004).
 
 ## Crash lab

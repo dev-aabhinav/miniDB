@@ -201,26 +201,40 @@ TEST_F(ServerTest, IntrospectionEndpoints) {
 
 TEST_F(ServerTest, EventStreamDeliversBatchesAndReleasesItsSlot) {
     std::string token = NewToken();
-    std::atomic<bool> got_commit{false};
-    std::string received;
-    std::thread viewer([&] {
-        httplib::Client c("127.0.0.1", port_);
-        c.Get("/api/events", [&](const char* data, std::size_t len) {
-            received.append(data, len);
-            if (Has(received, "\"commit\"")) got_commit = true;
-            return !got_commit;   // false = disconnect
+    // Watches `path` until a commit event arrives (or 20 queries later).
+    auto watch = [&](const std::string& path, std::string* received) {
+        std::atomic<bool> got_commit{false};
+        std::atomic<bool> give_up{false};
+        std::thread viewer([&] {
+            httplib::Client c("127.0.0.1", port_);
+            c.Get(path, [&](const char* data, std::size_t len) {
+                if (give_up) return false;   // a tick arrives every 250 ms, so this is checked often
+                received->append(data, len);
+                // `"commit",` is a commit EVENT ([seq, time, "commit", txn, ...]);
+                // the counters in every tick contain `"commit":` even when no
+                // event is delivered.
+                if (Has(*received, "\"commit\",")) got_commit = true;
+                return !got_commit;   // false = disconnect
+            });
         });
-    });
-    // Make something happen while the viewer watches.
-    for (int i = 0; i < 20 && !got_commit; ++i) {
-        Query(token, "SELECT COUNT(*) FROM orders");
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    viewer.join();
-    EXPECT_TRUE(got_commit.load());
+        // Make something happen while the viewer watches.
+        for (int i = 0; i < 20 && !got_commit; ++i) {
+            Query(token, "SELECT COUNT(*) FROM orders");
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        give_up = true;   // no commit event after 20 commits: the stream is broken
+        viewer.join();
+        return got_commit.load();
+    };
+    std::string received;
+    EXPECT_TRUE(watch("/api/events", &received));
     EXPECT_TRUE(Has(received, "event: tick"));
     EXPECT_TRUE(Has(received, "\"metrics\":"));
-    // The stream slot is given back after the viewer disconnected.
+    // A `since` from a previous run of the server (far beyond the newest
+    // event) must not silence the stream.
+    std::string resumed;
+    EXPECT_TRUE(watch("/api/events?since=999999999999", &resumed));
+    // The stream slots are given back after the viewers disconnected.
     for (int i = 0; i < 50 && api_->OpenEventStreams() > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }

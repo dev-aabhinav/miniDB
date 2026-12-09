@@ -483,7 +483,10 @@ void ApiServer::Routes() {
             SendError(res, 503, "too many live viewers right now; try again later");
             return;
         }
-        auto cursor = std::make_shared<std::uint64_t>(*since);
+        // A `since` beyond the newest event means the client remembers a
+        // previous run of the server (numbering restarts at 1): start from now,
+        // or it would receive nothing until this run caught up.
+        auto cursor = std::make_shared<std::uint64_t>(std::min(*since, db_->Events()->LastSeq()));
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider(
             "text/event-stream",
