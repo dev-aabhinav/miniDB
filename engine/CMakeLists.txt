@@ -12,7 +12,12 @@ add_library(minidb_engine
     src/transaction_manager.cpp
     src/recovery_manager.cpp
     src/database.cpp
+    src/lock_types.cpp
+    src/lock_manager.cpp
 )
+
+# The lock manager runs a deadlock-detector thread.
+target_link_libraries(minidb_engine PUBLIC Threads::Threads)
 
 # PUBLIC: anything linking minidb_engine can write #include "minidb/..."
 target_include_directories(minidb_engine PUBLIC include)
@@ -33,6 +38,7 @@ if(MINIDB_BUILD_TESTS)
         tests/recovery_test.cpp
         tests/crash_recovery_test.cpp
         tests/concurrency_test.cpp
+        tests/lock_manager_test.cpp
     )
     # The concurrency tests start threads.
     target_link_libraries(unit_tests PRIVATE Threads::Threads)

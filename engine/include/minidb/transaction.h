@@ -1,8 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <unordered_map>
 
 #include "minidb/config.h"
+#include "minidb/lock_types.h"
 
 namespace minidb {
 
@@ -20,13 +22,16 @@ enum class TransactionState {
 // (and recovery's undo pass) can walk this one transaction's history from
 // newest to oldest without scanning the whole log.
 //
-// Still no locking in M3: transactions are not isolated from each other yet
-// (strict 2PL arrives in M4). Code that runs several transactions at once
-// must not let them touch the same keys.
+// Isolation (M4): transactions that go through TransactionalTree take locks
+// (strict two-phase locking): every lock is kept until commit or abort.
+// Code that uses BPlusTree directly bypasses locking and must keep
+// concurrent transactions on disjoint keys itself.
 struct Transaction {
-    explicit Transaction(txn_id_t txn_id) : id(txn_id) {}
+    explicit Transaction(txn_id_t txn_id, IsolationLevel level = IsolationLevel::kSerializable)
+        : id(txn_id), isolation(level) {}
 
     txn_id_t id;
+    IsolationLevel isolation;
 
     // LSN of this transaction's latest log record. Written only by the thread
     // running the transaction (inside LogManager::Append), but READ by a
@@ -50,6 +55,16 @@ struct Transaction {
     // writes at its end (while it still holds its page latches; see
     // BPlusTree::LogOperationEnd).
     lsn_t compensation_undo_next = kInvalidLsn;
+
+    // Locks this transaction holds, and in which mode. Touched only by the
+    // thread running the transaction (inside LockManager calls, under the
+    // lock manager's mutex).
+    std::unordered_map<ResourceId, LockMode, ResourceIdHash> locks;
+
+    // Set by the deadlock detector (another thread) when this transaction was
+    // chosen to break a deadlock. Its pending and future lock requests fail
+    // with TransactionAbortedError; the caller must then Abort it.
+    std::atomic<bool> deadlock_victim{false};
 };
 
 }  // namespace minidb
