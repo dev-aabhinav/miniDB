@@ -257,12 +257,21 @@ std::vector<BufferPoolManager::FrameInfo> BufferPoolManager::Snapshot() {
     std::vector<FrameInfo> out;
     out.reserve(pages_.size());
     for (std::size_t f = 0; f < pages_.size(); ++f) {
-        const Page& p = pages_[f];
+        Page& p = pages_[f];   // not const: latching changes the latch
         std::int32_t type = 0;
         if (p.page_id_ != kInvalidPageId) {
-            // Reading the page type without the page latch: a frame being
-            // written may show a stale type for one snapshot. Display only.
-            std::memcpy(&type, p.data_ + kPageHeaderSize, sizeof(type));
+            // The page's bytes may only be read under its latch: another
+            // thread may be writing them right now (reading anyway is a data
+            // race, which TSan reports). TRY-latch, because waiting for a page
+            // latch while holding the pool mutex breaks the lock order (page
+            // latches come first) and could deadlock. A page being written
+            // is shown as busy.
+            if (p.TryRLatch()) {
+                std::memcpy(&type, p.data_ + kPageHeaderSize, sizeof(type));
+                p.RUnlatch();
+            } else {
+                type = kPageTypeBusy;
+            }
         }
         out.push_back(FrameInfo{static_cast<frame_id_t>(f), p.page_id_, p.pin_count_, p.is_dirty_, type});
     }

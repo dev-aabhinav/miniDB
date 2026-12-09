@@ -50,6 +50,7 @@ const char* PageKind(page_id_t page, std::int32_t type) {
     if (page == kInvalidPageId) return "empty";
     if (page == Catalog::kHeaderPage) return "db header";
     switch (type) {
+        case BufferPoolManager::kPageTypeBusy: return "busy";   // being written right now
         case 1: return "leaf";
         case 2: return "internal";
         case kHeapPageType: return "heap";

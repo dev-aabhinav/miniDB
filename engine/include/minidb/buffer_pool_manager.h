@@ -127,8 +127,10 @@ public:
         page_id_t page_id;   // kInvalidPageId: empty frame
         int pin_count;
         bool dirty;
-        std::int32_t page_type;   // first 4 bytes after the page LSN (tree node / heap page type)
+        std::int32_t page_type;   // first 4 bytes after the page LSN (tree node / heap page type),
+                                  // or kPageTypeBusy if the page was latched for writing
     };
+    static constexpr std::int32_t kPageTypeBusy = -1;
     std::vector<FrameInfo> Snapshot();
 
 private:

@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 
+#include <atomic>
 #include <thread>
 
 #include "crash_workload.h"
@@ -82,6 +83,41 @@ TEST(EventLogTest, EngineActivityIsPublished) {
         EXPECT_GT(ev->Count(EventType::kMerge), 0u);
         EXPECT_FALSE(db.Log()->RecentLsns().empty());
         EXPECT_EQ(db.Bpm()->Snapshot().size(), 16u);
+    }
+    crashtest::RemoveDatabaseFiles(prefix);
+}
+
+
+// The dashboard polls the buffer pool while queries run. Snapshot must not
+// read a page that another thread is writing (a data race: TSan checks this).
+TEST(EventLogTest, PoolSnapshotsWhileWritersRun) {
+    std::string prefix = "events_snapshot_" + std::to_string(::getpid());
+    crashtest::RemoveDatabaseFiles(prefix);
+    {
+        DatabaseOptions o;
+        o.pool_frames = 32;
+        Database db(prefix, o);
+        sql::Session s(&db);
+        ASSERT_TRUE(s.Execute("CREATE TABLE t (id INTEGER NOT NULL, pad VARCHAR(100))").ok);
+        ASSERT_TRUE(s.Execute("CREATE UNIQUE INDEX t_id ON t (id)").ok);
+        std::atomic<bool> done{false};
+        std::thread viewer([&] {
+            while (!done) {
+                for (const auto& f : db.Bpm()->Snapshot()) {
+                    EXPECT_TRUE(f.page_id == kInvalidPageId || f.page_id >= 0);
+                }
+            }
+        });
+        for (int batch = 0; batch < 10; ++batch) {
+            std::string rows;
+            for (int i = 0; i < 100; ++i) {
+                int id = batch * 100 + i;
+                rows += (i ? ", " : "") + std::string("(") + std::to_string(id) + ", '" + std::string(90, 'p') + "')";
+            }
+            ASSERT_TRUE(s.Execute("INSERT INTO t VALUES " + rows).ok);
+        }
+        done = true;
+        viewer.join();
     }
     crashtest::RemoveDatabaseFiles(prefix);
 }
