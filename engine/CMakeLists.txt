@@ -15,6 +15,8 @@ add_library(minidb_engine
     src/lock_types.cpp
     src/lock_manager.cpp
     src/transactional_tree.cpp
+    src/schema.cpp
+    src/key_codec.cpp
 )
 
 # The lock manager runs a deadlock-detector thread.
@@ -42,6 +44,7 @@ if(MINIDB_BUILD_TESTS)
         tests/concurrency_test.cpp
         tests/lock_manager_test.cpp
         tests/isolation_test.cpp
+        tests/schema_test.cpp
     )
     # The concurrency tests start threads.
     target_link_libraries(unit_tests PRIVATE Threads::Threads)
