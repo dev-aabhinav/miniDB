@@ -3,6 +3,7 @@
 #include <httplib.h>
 
 #include <deque>
+#include <optional>
 #include <thread>
 
 #include "minidb/b_plus_tree.h"
@@ -27,6 +28,16 @@ void SendError(httplib::Response& res, int status, const std::string& message) {
     w.String(message);
     w.EndObject();
     SendJson(res, status, w.Str());
+}
+
+// A non-negative integer query parameter. Absent -> `fallback`; anything
+// that is not plain digits -> nullopt (the caller answers 400). std::stoul
+// would accept "12abc" and throw on "abc", which became a 500.
+std::optional<std::uint64_t> UintParam(const httplib::Request& req, const char* name, std::uint64_t fallback) {
+    if (!req.has_param(name)) return fallback;
+    const std::string v = req.get_param_value(name);
+    if (v.empty() || v.size() > 19 || v.find_first_not_of("0123456789") != std::string::npos) return std::nullopt;
+    return std::stoull(v);   // at most 19 digits: always fits in 64 bits
 }
 
 // Visitor table names are shown without their internal prefix.
@@ -323,8 +334,12 @@ void ApiServer::Routes() {
 
     s.Get("/api/tree", [this](const httplib::Request& req, httplib::Response& res) {
         std::string name = req.get_param_value("index");
-        std::size_t max_nodes = 200;
-        if (req.has_param("max_nodes")) max_nodes = std::min<std::size_t>(1000, std::stoul(req.get_param_value("max_nodes")));
+        std::optional<std::uint64_t> max_param = UintParam(req, "max_nodes", 200);
+        if (!max_param) {
+            SendError(res, 400, "max_nodes must be a non-negative integer");
+            return;
+        }
+        std::size_t max_nodes = static_cast<std::size_t>(std::min<std::uint64_t>(1000, *max_param));
         std::string prefix;
         if (std::shared_ptr<Visitor> v = visitors_->Find(req.get_header_value("X-Visitor-Token"))) prefix = v->prefix;
         IndexInfo* index = prefix.empty() ? nullptr : db_->Catalog()->GetIndex(prefix + name);
@@ -424,8 +439,12 @@ void ApiServer::Routes() {
     });
 
     s.Get("/api/wal", [this](const httplib::Request& req, httplib::Response& res) {
-        std::size_t limit = 50;
-        if (req.has_param("limit")) limit = std::min<std::size_t>(64, std::stoul(req.get_param_value("limit")));
+        std::optional<std::uint64_t> limit_param = UintParam(req, "limit", 50);
+        if (!limit_param) {
+            SendError(res, 400, "limit must be a non-negative integer");
+            return;
+        }
+        std::size_t limit = static_cast<std::size_t>(std::min<std::uint64_t>(64, *limit_param));
         LogManager* log = db_->Log();
         std::vector<lsn_t> lsns = log->RecentLsns();
         if (lsns.size() > limit) lsns.erase(lsns.begin(), lsns.end() - static_cast<long>(limit));
@@ -454,13 +473,17 @@ void ApiServer::Routes() {
     s.Get("/api/metrics", [this](const httplib::Request&, httplib::Response& res) { SendJson(res, 200, MetricsJson()); });
 
     s.Get("/api/events", [this](const httplib::Request& req, httplib::Response& res) {
+        std::optional<std::uint64_t> since = UintParam(req, "since", db_->Events()->LastSeq());
+        if (!since) {
+            SendError(res, 400, "since must be a non-negative integer");
+            return;
+        }
         if (open_streams_.fetch_add(1) >= options_.max_event_streams) {
             open_streams_.fetch_sub(1);
             SendError(res, 503, "too many live viewers right now; try again later");
             return;
         }
-        auto cursor = std::make_shared<std::uint64_t>(db_->Events()->LastSeq());
-        if (req.has_param("since")) *cursor = std::stoull(req.get_param_value("since"));
+        auto cursor = std::make_shared<std::uint64_t>(*since);
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider(
             "text/event-stream",

@@ -175,6 +175,11 @@ TEST_F(ServerTest, IntrospectionEndpoints) {
     EXPECT_TRUE(Has(tree->body, "\"kind\":\"internal\"") || Has(tree->body, "\"kind\":\"leaf\""));
     EXPECT_TRUE(Has(tree->body, "\"truncated\":true"));   // 3 nodes, at most 2 shown
     EXPECT_EQ(Client().Get("/api/tree?index=nope")->status, 404);
+    // Bad numbers are the client's mistake (400), not a server error.
+    EXPECT_EQ(Client().Get("/api/tree?index=users_id&max_nodes=abc")->status, 400);
+    EXPECT_EQ(Client().Get("/api/tree?index=users_id&max_nodes=-1")->status, 400);
+    EXPECT_EQ(Client().Get("/api/wal?limit=12abc")->status, 400);
+    EXPECT_EQ(Client().Get("/api/events?since=x")->status, 400);
     Query(token, "CREATE TABLE mine (k INTEGER)");
     Query(token, "CREATE INDEX mine_k ON mine (k)");
     Query(token, "INSERT INTO mine VALUES (7)");
