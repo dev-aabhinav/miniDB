@@ -42,8 +42,10 @@ const char* ToString(LogRecordType type);
 
 // The logical operation an kOpEnd record describes (for logical undo).
 enum class OpKind : std::uint8_t {
-    kInsert = 1,   // undo = Remove(key)
-    kRemove = 2,   // undo = Insert(key, value)
+    kInsert = 1,       // tree:  undo = Remove(key)
+    kRemove = 2,       // tree:  undo = Insert(key, value)
+    kHeapInsert = 3,   // table heap (M5): undo = free slot `value` of page `op_page`
+    kHeapDelete = 4,   // table heap (M5): undo = clear that slot's tombstone
 };
 
 
@@ -67,9 +69,9 @@ struct LogRecord {
 
     // kOpEnd
     OpKind op = OpKind::kInsert;
-    page_id_t op_page = kInvalidPageId;   // the tree's header page
-    std::string key;                      // key bytes (the tree's key size)
-    std::int64_t value = 0;
+    page_id_t op_page = kInvalidPageId;   // tree: its header page; heap: the row's page
+    std::string key;                      // tree: key bytes (the tree's key size); heap: empty
+    std::int64_t value = 0;               // tree: the value; heap: the row's slot
 
     // kCheckpoint
     std::vector<std::pair<txn_id_t, lsn_t>> active_txns;   // (txn id, its last LSN)

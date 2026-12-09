@@ -86,6 +86,11 @@ std::string LogRecord::Describe() const {
             if (type == LogRecordType::kClrPage) s << " undo_next " << undo_next;
             break;
         case LogRecordType::kOpEnd:
+            if (op == OpKind::kHeapInsert || op == OpKind::kHeapDelete) {
+                s << (op == OpKind::kHeapInsert ? " heap insert" : " heap delete") << " row (" << op_page << ","
+                  << value << ") undo_next " << undo_next;
+                break;
+            }
             s << (op == OpKind::kInsert ? " insert" : " remove") << " key ";
             if (key.size() == 8) {
                 s << DecodeInt64Key(key.data());   // an int64 tree: show the number

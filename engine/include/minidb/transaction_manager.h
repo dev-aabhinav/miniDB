@@ -43,6 +43,15 @@ public:
     // the keys this transaction wrote.
     void Abort(Transaction* txn);
 
+    // True while the transaction is running or rolling back; false once its
+    // COMMIT is durable or its rollback finished (it has left the table), or
+    // if it never existed. The table heap reclaims a tombstone only when its
+    // deleting transaction is no longer active.
+    bool IsActive(txn_id_t id) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return active_.count(id) > 0;
+    }
+
     // (txn id, last LSN) of every running transaction, for checkpoints.
     std::vector<std::pair<txn_id_t, lsn_t>> ActiveTransactions() const;
 

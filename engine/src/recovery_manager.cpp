@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "minidb/b_plus_tree.h"
+#include "minidb/table_heap.h"
 #include "minidb/page_header.h"
 
 namespace minidb {
@@ -69,6 +70,11 @@ lsn_t UndoRecord(const LogRecord& record, Transaction* txn, BufferPoolManager* b
         }
 
         case LogRecordType::kOpEnd: {
+            if (record.op == OpKind::kHeapInsert || record.op == OpKind::kHeapDelete) {
+                // Table heap: undone by RID (TableHeap::UndoOperation writes the CLR).
+                TableHeap::UndoOperation(record, txn, bpm, log);
+                return record.undo_next;
+            }
             // Logical undo: the operation finished, so its pages may have been
             // split or merged by later operations since. Undo by meaning, not
             // by bytes. The inverse operation's own page writes are logged
