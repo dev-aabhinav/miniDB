@@ -81,8 +81,10 @@ commands and machine specs are in [`bench/results/`](bench/results/).
 |---|---|
 | Random `kill -9` crashes, every recovery checked for exact committed data + valid B+ tree | 1,000 / 1,000 passed |
 | Same, plus a simulated power loss (random cut of the unsynced log tail) | 1,000 / 1,000 passed |
-| Random `kill -9` with 4 threads writing concurrently (exact per-thread check) | 1,000 / 1,000 passed ([results](bench/results/crash_test_threads_2026-12-09.md)) |
-| Same with 4 threads + simulated power loss | 1,000 / 1,000 passed |
+| Random `kill -9` with 4 threads writing concurrently (exact per-thread check) | 1,000 / 1,000 passed in M3, but M5 stress testing then found two rare recovery bugs in this scenario (1 to 2 runs in 100 of the test under parallel stress; fixed, with regression tests). After the fixes: 1,000 / 1,000 again ([results](bench/results/crash_test_threads_m5_2026-12-09.md)) |
+| Same with 4 threads + simulated power loss | after the fixes: 1,000 / 1,000 |
+| All eight crash tests, 240 runs each, 6 processes in parallel (after the fixes) | 1,920 / 1,920 passed |
+| Tables with a UNIQUE and a composite index, 4 threads, random `kill -9`: row count, sum and every index exact | 300 / 300, and 300 / 300 with power loss ([results](bench/results/table_crash_test_2026-12-09.md)) |
 | Bank transfers in locked transactions (4 threads) + random `kill -9`: total exact after every recovery | 300 / 300, and 300 / 300 with power loss ([results](bench/results/bank_crash_test_2026-12-09.md)) |
 | Recovery time in those runs (median / p99) | 1.15 ms / 3.20 ms (kill only) |
 | Recovery time, 8.0 MB of log after the checkpoint, nothing flushed, 1,000-op loser | 67.8 ms |
@@ -98,7 +100,16 @@ commands and machine specs are in [`bench/results/`](bench/results/).
 | Buffer pool alone, page accesses/sec, 1 -> 2 threads | 22.6M -> 2.25M (single pool mutex) |
 | Optimistic vs pessimistic latch crabbing at 4 threads | 1.9x / 3.8x / 2.4x faster |
 
-Throughput with logging and SQL benchmarks: not measured yet. Index-only results from the
+**Tables and indexes** ([`table_2026-12-09.md`](bench/results/table_2026-12-09.md), 100,000 rows, 1 thread, fsync off)
+
+| Measurement | Result |
+|---|---|
+| Inserts/sec with 0 / 1 / 2 secondary indexes | 72k / 27k / 16k |
+| Point lookup `WHERE id = k`: unique index vs full scan | 3.7 us vs 24.9 ms |
+| Range query, index scan time / full scan time, at 1% / 10% / 30% / 100% of rows | 0.05x / 0.38x / 1.05x / 3.4x |
+| B+ tree, 1 thread, after the byte-key change vs before (read-heavy / mixed / write-heavy) | -10% / -7% / -27% ([results](bench/results/tree_bytes_keys_2026-12-09.md)) |
+
+SQL benchmarks: not measured yet (M6). Index-only results from the
 original engine (before the page-LSN layout change) are kept in `bench/results/` with their dates.
 
 ## Repository map

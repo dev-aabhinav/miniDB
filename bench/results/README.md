@@ -13,3 +13,12 @@ The project3 files above were measured with the OLD capacities and have not been
 
 M2 results: `recovery_2026-12-08.md` (recovery time vs log size, log volume per insert) and
 `crash_test_2026-12-08.md` (2 x 1,000 random kills).
+
+M3/M4 results: `concurrency_2026-12-09.md`, `crash_test_threads_2026-12-09.md`, `bank_crash_test_2026-12-09.md`.
+
+M5 results:
+- `table_2026-12-09.md`: insert cost of indexes, index scan vs full scan by selectivity.
+- `table_crash_test_2026-12-09.md`: tables with two indexes, 2 x 300 random kills.
+- `crash_test_threads_m5_2026-12-09.md`: the 4-thread crash runs repeated after two recovery bugs were
+  found and fixed in M5 (the M3 file's runs passed, but did not hit them; see that file).
+- `tree_bytes_keys_2026-12-09.md`: B+ tree throughput after the byte-key change (single-thread cost).
