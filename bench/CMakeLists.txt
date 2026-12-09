@@ -1,8 +1,8 @@
 # Benchmark programs. Run them from the Release build only; numbers from a
 # Debug or sanitizer build are not meaningful. Results go in bench/results/.
-foreach(prog bench_range_scan bench_lookup cache_probe hash_growth bench_flooding bench_recovery)
+foreach(prog bench_range_scan bench_lookup cache_probe hash_growth bench_flooding bench_recovery bench_concurrency bench_pool_contention)
     add_executable(${prog} ${prog}.cpp)
-    target_link_libraries(${prog} PRIVATE minidb_engine)
+    target_link_libraries(${prog} PRIVATE minidb_engine Threads::Threads)
 endforeach()
 
 # map_node_gaps measures std::map only, so it does not need the engine.
