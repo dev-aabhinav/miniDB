@@ -9,13 +9,14 @@
 // Each piece is its own logged operation with logical undo, so aborting the
 // transaction (or a crash) rolls back the row and its index entries together.
 //
-// Locks (strict 2PL, ADR 0025). Like the M4 tree, two levels: the TABLE and
+// Locks (strict 2PL, ADR 0028). Like the M4 tree, two levels: the TABLE and
 // its ROWS (by RID).
 //
 //                   READ UNCOMMITTED   READ COMMITTED        SERIALIZABLE
 //   Scan/IndexScan  none               S table (statement)   S table (until commit)
 //   Get             none               S table (statement)   S table (until commit)
-//   Insert/Delete   IX table, X row    IX table, X row       IX table, X row
+//   Insert/Delete   IX table, X row,   (same)                (same)
+//                   X unique keys
 //
 // Readers lock the whole table: S conflicts with every writer's IX, so a
 // reader never sees uncommitted rows or index entries and no phantom can
@@ -24,11 +25,15 @@
 // readers and writers of different rows overlap. Writers of different rows
 // do not block each other (IX + IX), only writers of the same row (X).
 //
-// UNIQUE indexes: if an insert's key already exists, the row holding it may
-// belong to a transaction that is still running and may still abort. The
-// insert then undoes its own partial work, waits for a lock on that row (S),
-// and checks again: the key still there -> DuplicateKeyError; gone (the
-// other transaction aborted or deleted it) -> the insert is retried.
+// UNIQUE indexes: writers also lock each unique key VALUE (X, until the end
+// of the transaction), named by a 64-bit hash of the key bytes (a collision
+// only makes two writers wait for each other needlessly; it can never let a
+// conflict through). Without it, T1 could delete the row with id 5 (its
+// index entry goes), T2 insert a new id 5 (the tree has room for the key),
+// and T1 roll back: the old row comes back but its index entry cannot, and
+// the table now holds id 5 twice. With the key lock T2 waits for T1. And once
+// an inserter holds the key lock, any entry it finds for that key belongs to
+// a committed row (or its own transaction): a sure duplicate.
 //
 // Locks are always taken BEFORE any page latch (lock waits can be long;
 // latches are held for microseconds and never across a lock wait).
@@ -55,9 +60,15 @@ public:
     // its key (after waiting for the holder to finish).
     RID Insert(Transaction* txn, TableInfo* table, const Row& row);
 
-    // Deletes the row at `rid` and its index entries. False if there is no
-    // live row there.
-    bool Delete(Transaction* txn, TableInfo* table, RID rid);
+    // Deletes the row at `rid` and its index entries; returns the row that
+    // was deleted, or nullopt if there is no live row there.
+    //
+    // Returning the row matters: a caller that found `rid` earlier WITHOUT
+    // holding a lock on it (READ COMMITTED) must check that it deleted the
+    // row it meant to. In between, that row may have been deleted by someone
+    // else, its slot reclaimed and reused by a different row (the "ABA"
+    // problem). The X lock taken here makes the returned row the truth.
+    std::optional<Row> Delete(Transaction* txn, TableInfo* table, RID rid);
 
     // The row at `rid`, or nullopt.
     std::optional<Row> Get(Transaction* txn, TableInfo* table, RID rid);
@@ -79,10 +90,9 @@ private:
     bool LockForRead(Transaction* txn, TableInfo* table);
     void UnlockAfterRead(Transaction* txn, TableInfo* table, bool release);
 
-    // One attempt at an insert. On a unique conflict it undoes its own
-    // partial work and returns the conflicting entry's RID (nullopt = done).
-    std::optional<RID> TryInsert(Transaction* txn, TableInfo* table, const Row& row,
-                                 const std::vector<IndexInfo*>& indexes, RID* out);
+    // X locks on the row's values in every UNIQUE index (rows with a NULL in
+    // the key need none: NULLs never conflict).
+    void LockUniqueKeys(Transaction* txn, const std::vector<IndexInfo*>& indexes, const Row& row);
 
     Catalog* catalog_;
     LockManager* locks_;

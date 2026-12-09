@@ -6,6 +6,16 @@ namespace minidb {
 
 namespace {
 
+// FNV-1a, 64 bits: a simple, well-known hash. Used only to NAME a lock.
+std::int64_t HashKey(const std::string& bytes) {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : bytes) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return static_cast<std::int64_t>(h);
+}
+
 ResourceId RowLock(const TableInfo* table, RID rid) {
     return ResourceId::Row(table->heap->FirstPageId(), rid.Pack());
 }
@@ -47,35 +57,16 @@ void TableManager::UnlockAfterRead(Transaction* txn, TableInfo* table, bool rele
 }
 
 
-std::optional<RID> TableManager::TryInsert(Transaction* txn, TableInfo* table, const Row& row,
-                                           const std::vector<IndexInfo*>& indexes, RID* out) {
-    RID rid = table->heap->Insert(EncodeRow(table->schema, row), txn);
-    // Nobody can see the new row yet, but the X lock is what keeps any other
-    // writer from deleting it (or a unique-conflict waiter from deciding)
-    // before we finish.
-    locks_->Lock(txn, RowLock(table, rid), LockMode::kExclusive);
-
-    std::vector<std::pair<IndexInfo*, std::string>> done;
+void TableManager::LockUniqueKeys(Transaction* txn, const std::vector<IndexInfo*>& indexes, const Row& row) {
     for (IndexInfo* index : indexes) {
-        std::string key = index->codec.Encode(row, rid);
-        if (index->tree->Insert(key, rid.Pack(), txn)) {
-            done.emplace_back(index, std::move(key));
-            continue;
-        }
-        // UNIQUE conflict. Who holds the key? (It may vanish meanwhile: then
-        // the returned RID is invalid and the caller simply retries.)
-        std::optional<ValueType> holder = index->tree->Find(key);
-        // Undo this attempt's own work with forward operations: if the
-        // transaction commits they cancel out; if it aborts, everything is
-        // undone in reverse anyway.
-        for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            it->first->tree->Remove(it->second, txn);
-        }
-        table->heap->Delete(rid, txn);
-        return holder ? RID::Unpack(*holder) : RID{};
+        if (!index->unique) continue;
+        bool has_null = false;
+        for (std::size_t c : index->columns) has_null = has_null || row[c].is_null;
+        if (has_null) continue;
+        // A unique key without NULLs does not depend on the RID (zero suffix).
+        std::string key = index->codec.Encode(row, RID{});
+        locks_->Lock(txn, ResourceId::Key(index->tree->HeaderPageId(), HashKey(key)), LockMode::kExclusive);
     }
-    *out = rid;
-    return std::nullopt;
 }
 
 
@@ -88,40 +79,49 @@ RID TableManager::Insert(Transaction* txn, TableInfo* table, const Row& row) {
     // The index list is read AFTER the table lock: CreateIndex publishes a new
     // index while holding X on the table, so we see it (see catalog.h).
     std::vector<IndexInfo*> indexes = catalog_->IndexesOf(table);
+    LockUniqueKeys(txn, indexes, row);   // locks before any latch, as always
 
-    while (true) {
-        RID rid;
-        std::optional<RID> conflict = TryInsert(txn, table, row, indexes, &rid);
-        if (!conflict) {
-            return rid;
+    RID rid = table->heap->Insert(EncodeRow(table->schema, row), txn);
+    // Nobody can see the new row yet, but the X lock is what keeps any other
+    // writer from deleting it before we finish.
+    locks_->Lock(txn, RowLock(table, rid), LockMode::kExclusive);
+
+    std::vector<std::pair<IndexInfo*, std::string>> done;
+    for (IndexInfo* index : indexes) {
+        std::string key = index->codec.Encode(row, rid);
+        if (index->tree->Insert(key, rid.Pack(), txn)) {
+            done.emplace_back(index, std::move(key));
+            continue;
         }
-        if (!conflict->IsValid()) {
-            continue;   // the conflicting entry vanished: just try again
+        // UNIQUE conflict. We hold the key's lock, so the entry belongs to a
+        // committed row or to this transaction: a duplicate for sure. Undo
+        // this statement's own work with forward operations (if the
+        // transaction commits they cancel out; if it aborts, everything is
+        // undone in reverse anyway), then report it.
+        for (auto it = done.rbegin(); it != done.rend(); ++it) {
+            it->first->tree->Remove(it->second, txn);
         }
-        // Wait until the holder of the key has finished (it holds X on its
-        // row until commit or rollback), then look again.
-        locks_->Lock(txn, RowLock(table, *conflict), LockMode::kShared);
-        for (IndexInfo* index : indexes) {
-            if (index->unique && index->tree->Find(index->codec.Encode(row, *conflict)).has_value()) {
-                throw DuplicateKeyError(DescribeKey(index, row));
-            }
-        }
-        // Not there any more (the other transaction rolled back or deleted
-        // it): retry.
+        table->heap->Delete(rid, txn);
+        throw DuplicateKeyError(DescribeKey(index, row));
     }
+    return rid;
 }
 
 
-bool TableManager::Delete(Transaction* txn, TableInfo* table, RID rid) {
+std::optional<Row> TableManager::Delete(Transaction* txn, TableInfo* table, RID rid) {
     locks_->Lock(txn, table->LockId(), LockMode::kIntentionExclusive);
     locks_->Lock(txn, RowLock(table, rid), LockMode::kExclusive);
 
     std::optional<std::string> bytes = table->heap->Get(rid);
     if (!bytes) {
-        return false;
+        return std::nullopt;
     }
     Row row = DecodeRow(table->schema, *bytes);
-    for (IndexInfo* index : catalog_->IndexesOf(table)) {
+    std::vector<IndexInfo*> indexes = catalog_->IndexesOf(table);
+    // The key values this row frees must stay taken until we finish: if we
+    // roll back, the row and its entries come back (see the header).
+    LockUniqueKeys(txn, indexes, row);
+    for (IndexInfo* index : indexes) {
         ValueType removed = -1;
         if (!index->tree->Remove(index->codec.Encode(row, rid), txn, &removed) || removed != rid.Pack()) {
             // The index and the heap disagree: never expected, so stop loudly
@@ -130,7 +130,7 @@ bool TableManager::Delete(Transaction* txn, TableInfo* table, RID rid) {
         }
     }
     table->heap->Delete(rid, txn);
-    return true;
+    return row;
 }
 
 

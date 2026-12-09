@@ -159,7 +159,9 @@ TEST_F(CatalogTest, IndexesStayInStepWithTheHeap) {
                 tm.Insert(txn, t, User(next_id++, email, cities[rng() % 5], age));
             } else {
                 std::size_t i = rng() % rows.size();
-                tm.Delete(txn, t, rows[i].first);
+                std::optional<Row> gone = tm.Delete(txn, t, rows[i].first);
+                ASSERT_TRUE(gone.has_value());
+                EXPECT_EQ(*gone, rows[i].second);
                 rows.erase(rows.begin() + static_cast<long>(i));
             }
         }
@@ -337,6 +339,68 @@ TEST_F(CatalogTest, CreateIndexWhileWritersRun) {
     stop = true;
     for (auto& w : writers) w.join();
     EXPECT_EQ(CheckTableConsistency(db, t), "");
+}
+
+
+// Four threads fight over 16 ids in a UNIQUE index: inserts that conflict
+// (waiting for the holder, then failing or retrying), deletes of rows others
+// are deleting, deadlocks, rollbacks. Afterwards: rows = committed inserts -
+// committed deletes, ids unique, heap and indexes in step.
+TEST_F(CatalogTest, ContendedUniqueInsertsAndDeletes) {
+    Database db(prefix_, Options());
+    TableInfo* t = db.Catalog()->CreateTable("users", Users());
+    IndexInfo* by_id = db.Catalog()->CreateIndex("by_id", "users", {"id"}, true);
+    db.Catalog()->CreateIndex("by_city", "users", {"city"}, false);
+    TableManager tm(db.Catalog(), db.Locks());
+    std::atomic<long> inserted{0}, deleted{0}, duplicates{0}, deadlocks{0};
+
+    auto worker = [&](unsigned seed) {
+        std::mt19937 r(seed);
+        for (int n = 0; n < 150; ++n) {
+            Transaction* txn = db.Begin(IsolationLevel::kReadCommitted);
+            long ins = 0, del = 0;
+            try {
+                for (int op = 0; op < 3; ++op) {
+                    std::int64_t id = static_cast<std::int64_t>(r() % 16);
+                    if (r() % 2 == 0) {
+                        tm.Insert(txn, t, User(id, "", "c" + std::to_string(id % 3), 0));
+                        ++ins;
+                    } else {
+                        auto found = tm.IndexScan(txn, by_id, {Value::Integer(id)}, {Value::Integer(id)});
+                        if (!found.empty()) {
+                            std::optional<Row> gone = tm.Delete(txn, t, found[0].first);
+                            if (gone && (*gone)[0] == Value::Integer(id)) {
+                                ++del;
+                            } else if (gone) {
+                                throw DuplicateKeyError("slot reused by another row: roll back");
+                            }
+                        }
+                    }
+                }
+                if (r() % 5 == 0) {
+                    db.Abort(txn);
+                } else {
+                    db.Commit(txn);
+                    inserted += ins;
+                    deleted += del;
+                }
+            } catch (const DuplicateKeyError&) {
+                ++duplicates;
+                db.Abort(txn);
+            } catch (const TransactionAbortedError&) {
+                ++deadlocks;
+                db.Abort(txn);
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < 4; ++i) threads.emplace_back(worker, 100 + i);
+    for (auto& th : threads) th.join();
+
+    EXPECT_EQ(CheckTableConsistency(db, t), "");
+    EXPECT_EQ(static_cast<long>(RowSet(t).size()), inserted.load() - deleted.load());
+    std::printf("    [contended unique] %ld inserts, %ld deletes committed; %ld duplicate refusals, %ld deadlock victims\n",
+                inserted.load(), deleted.load(), duplicates.load(), deadlocks.load());
 }
 
 
