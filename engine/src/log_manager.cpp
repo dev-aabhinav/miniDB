@@ -83,6 +83,20 @@ LogManager::LogManager(const std::string& path) : path_(path) {
         }
         // Until recovery has scanned it, assume the whole file is log.
         next_lsn_.store(static_cast<lsn_t>(st.st_size));
+
+        // Everything in the file is about to be treated as durable (see
+        // durable_end_ below), and recovery will act on it: redo may write
+        // data pages built from these records. But a killed process can leave
+        // log bytes that reached the OS and were never fsynced. If they were
+        // lost in a power failure AFTER recovery wrote such pages, the data
+        // file would hold changes whose log records are gone (the WAL rule
+        // broken one level up). So make them durable first. (PostgreSQL
+        // fsyncs its whole data directory at startup after a crash, for the
+        // same reason.) Found by the 4-thread power-loss crash test.
+        if (::fsync(fd_) != 0) {
+            ::close(fd_);
+            ThrowErrno("fsync " + path_);
+        }
     }
 
     written_end_ = next_lsn_.load();

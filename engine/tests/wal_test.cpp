@@ -226,9 +226,11 @@ TEST_F(WalTest, FlushUntilSyncsOnlyWhenNeeded) {
 // if that FlushUntil returns, the observer must already cover it.
 TEST_F(WalTest, ObserverHearsOfDurableBytesBeforeOtherThreads) {
     LogManager log(prefix_ + ".wal");
+    std::atomic<bool> armed{false};   // setting an observer calls it once at once: not that call
     std::atomic<bool> in_observer{false};
     std::atomic<bool> release{false};
     log.SetDurableObserver([&](lsn_t) {
+        if (!armed.load()) return;
         in_observer.store(true);
         while (!release.load()) {
             std::this_thread::yield();
@@ -237,6 +239,7 @@ TEST_F(WalTest, ObserverHearsOfDurableBytesBeforeOtherThreads) {
     LogRecord r = PageWrite(1, 8, {'a'}, {'b'});
     lsn_t lsn = log.Append(r, nullptr);
 
+    armed.store(true);
     std::thread flusher([&] { log.FlushUntil(lsn); });   // blocks inside the observer
     while (!in_observer.load()) {
         std::this_thread::yield();

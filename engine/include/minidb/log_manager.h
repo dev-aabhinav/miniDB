@@ -89,7 +89,14 @@ public:
     // Tests only: called with the new durable end after every fsync. The
     // crash test publishes it to shared memory so the parent process can
     // simulate a power loss by cutting the log back to that point.
-    void SetDurableObserver(std::function<void(lsn_t)> observer) { durable_observer_ = std::move(observer); }
+    // The observer is told the CURRENT durable end at once (everything found
+    // in the file at open is durable: the constructor fsyncs it), then after
+    // every sync.
+    void SetDurableObserver(std::function<void(lsn_t)> observer) {
+        std::lock_guard<std::mutex> lock(mu_);
+        durable_observer_ = std::move(observer);
+        if (durable_observer_) durable_observer_(durable_end_.load());
+    }
 
     // Tests only: called after every append with this log manager and the
     // appended record. Crash tests use it to kill the process at an exact

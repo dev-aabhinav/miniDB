@@ -7,8 +7,12 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/mman.h>
+
 #include <unistd.h>
 
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -41,7 +45,7 @@ protected:
         crashtest::RemoveDatabaseFiles(prefix_);
 
         // Every test starts from a database with an empty tree, created and
-        // closed cleanly, so the tree's header page id is known (page 0).
+        // closed cleanly, so the tree's header page id is known.
         Database db(prefix_, Options());
         Transaction* txn = db.Begin();
         BPlusTree tree(db.Bpm(), kInvalidPageId, kLeafMax, kInternalMax, txn);
@@ -275,6 +279,61 @@ TEST_F(RecoveryTest, InterleavedWinnerAndLoser) {
 
 
 // A clean close takes a checkpoint, so reopening has nothing to redo or undo.
+// A killed process leaves log bytes in the OS cache that were never
+// fsynced. The next process sees them in the file. If its recovery acts on
+// them (redo writes data pages built from them) before they are durable, a
+// power loss can then take the log records away while the data pages keep
+// their effects: the WAL rule is broken one level up. So opening a database
+// must first make the log it found durable (and say so to the observer).
+//
+// Deterministic version of what the 4-thread power-loss crash test found:
+//   child A: commit some keys (durable), then a big unfinished transaction
+//            whose records reach the file without an fsync; kill -9
+//   child B: recover with a tiny pool (redo evicts data pages built from
+//            those records); kill -9 as soon as undo begins
+//   parent:  cut the log exactly at the durable end last reported (the
+//            worst power loss allowed), recover: only the committed keys.
+TEST_F(RecoveryTest, LogFoundAtOpenIsMadeDurableBeforeRecoveryUsesIt) {
+    auto* durable = static_cast<std::atomic<std::uint64_t>*>(
+        ::mmap(nullptr, sizeof(std::atomic<std::uint64_t>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    new (durable) std::atomic<std::uint64_t>(0);
+    // Child A: a big pool, so no eviction forces the log to disk: its records
+    // reach the file only when the log buffer fills (written, not fsynced).
+    DatabaseOptions o = Options(1024);
+    o.durable_observer = [durable](lsn_t end) { durable->store(end); };
+
+    ASSERT_TRUE(RunInChildAndCrash(prefix_, o, [&](Database& db) {
+        InsertCommitted(db, 0, 50);
+        BPlusTree tree(db.Bpm(), header_);
+        Transaction* txn = db.Begin();
+        for (std::int64_t k = 1000; k < 4000; ++k) tree.Insert(k, V(k), txn);   // never committed, never synced
+    }));
+
+    // Child B: a tiny pool, so redo evicts pages built from those records.
+    // Killed at its first log append, i.e. when undo starts (redo appends
+    // nothing), before undo's own page writes could force a log flush.
+    std::uint64_t wal_size_before_b = 0;
+    {
+        std::ifstream wal(prefix_ + ".wal", std::ios::binary | std::ios::ate);
+        wal_size_before_b = static_cast<std::uint64_t>(wal.tellg());
+    }
+    ASSERT_GT(wal_size_before_b, durable->load()) << "child A must leave unsynced log bytes";
+    DatabaseOptions ob = Options(16);
+    ob.durable_observer = o.durable_observer;
+    ob.append_observer = [](LogManager&, const LogRecord&) {
+        ::kill(::getpid(), SIGKILL);   // no flush: die exactly as a crash would
+    };
+    ASSERT_TRUE(RunInChildAndCrash(prefix_, ob, [](Database&) {}));
+
+    ASSERT_EQ(::truncate((prefix_ + ".wal").c_str(), static_cast<off_t>(durable->load())), 0);
+    ::munmap(durable, sizeof(std::atomic<std::uint64_t>));
+    Database db(prefix_, Options());
+    BPlusTree tree(db.Bpm(), header_);
+    EXPECT_EQ(tree.CheckIntegrity(), "");
+    EXPECT_EQ(ReadAll(tree), Range(0, 50));
+}
+
+
 TEST_F(RecoveryTest, CleanShutdownNeedsNoRedo) {
     {
         Database db(prefix_, Options());
