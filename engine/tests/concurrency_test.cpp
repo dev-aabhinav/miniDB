@@ -176,7 +176,9 @@ void MixedWorkload(BPlusTree& tree, int ops_per_writer) {
         } else {
             // Scanner: keys must be strictly increasing and carry their values,
             // whatever the writers are doing to the pages underneath.
-            while (writers_done.load() < kWriters) {
+            // do-while: at least one scan even if the writers finish first
+            // (otherwise "scans > 0" below would depend on thread timing).
+            do {
                 std::int64_t prev = -1;
                 for (auto it = tree.Begin(); it.Valid(); it.Next()) {
                     ASSERT_GT(it.Key(), prev);
@@ -184,7 +186,7 @@ void MixedWorkload(BPlusTree& tree, int ops_per_writer) {
                     prev = it.Key();
                 }
                 ++scans;
-            }
+            } while (writers_done.load() < kWriters);
         }
     });
 

@@ -218,8 +218,44 @@ TEST_F(IsolationTest, ConcurrentIncrementsLoseNoUpdates) {
     Transaction* check = db_->Begin();
     EXPECT_EQ(tt_->Get(check, 1), kThreads * kIncrements);
     db_->Commit(check);
-    EXPECT_GT(db_->Locks()->NumDeadlocks(), 0u);   // the upgrade deadlocks really happened
+    // Whether deadlocks occur here depends on how the threads happen to
+    // overlap (a run where they barely overlapped had none), so it is only
+    // reported, never asserted. ReadThenWriteBySameKeyDeadlocks below forces one.
     std::printf("    [measured] %d increments, %d deadlock retries\n", kThreads * kIncrements, retries.load());
+}
+
+
+// The deadlock behind lost-update prevention, forced deterministically: two
+// transactions both read key 1 (S locks), then both write it. Each upgrade
+// waits for the other's S lock: a cycle. Exactly one must be aborted (the
+// younger), and the other's write must go through.
+TEST_F(IsolationTest, ReadThenWriteBySameKeyDeadlocks) {
+    Seed(1, 10);
+    Transaction* older = db_->Begin();
+    Transaction* younger = db_->Begin();
+    ASSERT_EQ(tt_->Get(older, 1), 10);
+    ASSERT_EQ(tt_->Get(younger, 1), 10);
+
+    std::atomic<bool> older_wrote{false}, younger_aborted{false};
+    std::thread a([&] { tt_->Put(older, 1, 11); older_wrote = true; });
+    std::thread b([&] {
+        try {
+            tt_->Put(younger, 1, 12);
+        } catch (const TransactionAbortedError&) {
+            younger_aborted = true;
+        }
+    });
+    b.join();                 // the detector (every 5 ms) aborts the younger one
+    EXPECT_TRUE(younger_aborted.load());
+    db_->Abort(younger);      // releases its S lock: now the older one can upgrade
+    a.join();
+    EXPECT_TRUE(older_wrote.load());
+    db_->Commit(older);
+
+    Transaction* check = db_->Begin();
+    EXPECT_EQ(tt_->Get(check, 1), 11);
+    db_->Commit(check);
+    EXPECT_GE(db_->Locks()->NumDeadlocks(), 1u);
 }
 
 
@@ -236,7 +272,7 @@ TEST_F(IsolationTest, BankTransfersKeepTheTotalUnderSerializable) {
     std::atomic<int> audits{0}, aborts{0};
 
     auto auditor = [&] {
-        while (!stop.load()) {
+        do {   // at least one audit, whatever the thread timing
             Transaction* t = db_->Begin();
             try {
                 std::int64_t sum = 0;
@@ -247,7 +283,7 @@ TEST_F(IsolationTest, BankTransfersKeepTheTotalUnderSerializable) {
             } catch (const TransactionAbortedError&) {
                 db_->Abort(t);
             }
-        }
+        } while (!stop.load());
     };
 
     auto teller = [&](int seed) {
