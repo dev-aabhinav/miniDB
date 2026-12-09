@@ -183,10 +183,15 @@ void LogManager::Sync() {
         }
         ++num_fsyncs_;
     }
-    durable_end_.store(written_end_);
+    // Observer first, then publish: once durable_end_ changes, other threads'
+    // FlushUntil can return without the lock (and their commits count as
+    // done), so the observer must already know these bytes are durable.
+    // The other order let a crash test cut away an acknowledged commit when a
+    // kill landed between the two lines.
     if (durable_observer_) {
-        durable_observer_(durable_end_);
+        durable_observer_(written_end_);
     }
+    durable_end_.store(written_end_);
 }
 
 

@@ -2,9 +2,12 @@
 
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "minidb/buffer_pool_manager.h"
@@ -203,6 +206,45 @@ TEST_F(WalTest, FlushUntilSyncsOnlyWhenNeeded) {
 
     log.FlushUntil(lsn);                      // already durable
     EXPECT_EQ(log.NumFsyncs(), fsyncs + 1);
+}
+
+
+// The durable observer (used by crash tests to know which log bytes survive a
+// power cut) must hear about new durable bytes BEFORE any thread can see them
+// through DurableEnd(). Otherwise another thread's FlushUntil takes the fast
+// path, its commit is acknowledged, and a kill before the observer runs makes
+// the crash test cut away a commit it counts as finished. Here one thread is
+// held inside the observer while another asks for an already-written LSN:
+// if that FlushUntil returns, the observer must already cover it.
+TEST_F(WalTest, ObserverHearsOfDurableBytesBeforeOtherThreads) {
+    LogManager log(prefix_ + ".wal");
+    std::atomic<bool> in_observer{false};
+    std::atomic<bool> release{false};
+    log.SetDurableObserver([&](lsn_t) {
+        in_observer.store(true);
+        while (!release.load()) {
+            std::this_thread::yield();
+        }
+    });
+    LogRecord r = PageWrite(1, 8, {'a'}, {'b'});
+    lsn_t lsn = log.Append(r, nullptr);
+
+    std::thread flusher([&] { log.FlushUntil(lsn); });   // blocks inside the observer
+    while (!in_observer.load()) {
+        std::this_thread::yield();
+    }
+
+    std::atomic<bool> returned{false};
+    std::thread second([&] {
+        log.FlushUntil(lsn);   // must wait: the observer has not finished
+        returned.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));   // time to return wrongly
+    bool returned_early = returned.load();
+    release.store(true);
+    flusher.join();
+    second.join();
+    EXPECT_FALSE(returned_early) << "FlushUntil returned while the observer was still running";
 }
 
 
