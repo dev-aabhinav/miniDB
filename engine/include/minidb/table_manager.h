@@ -38,6 +38,7 @@
 // Locks are always taken BEFORE any page latch (lock waits can be long;
 // latches are held for microseconds and never across a lock wait).
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -69,6 +70,22 @@ public:
     // else, its slot reclaimed and reused by a different row (the "ABA"
     // problem). The X lock taken here makes the returned row the truth.
     std::optional<Row> Delete(Transaction* txn, TableInfo* table, RID rid);
+
+    // Like Delete, but only if `still_matches(row)` holds for the row as it is
+    // once locked. For DELETE/UPDATE ... WHERE: the WHERE was evaluated by a
+    // scan that may not have locked the row (READ COMMITTED), so it is checked
+    // again under the row's X lock. Returns the deleted row, or nullopt if the
+    // row is gone or no longer matches (nothing deleted; the lock is kept).
+    std::optional<Row> DeleteIf(Transaction* txn, TableInfo* table, RID rid,
+                                const std::function<bool(const Row&)>& still_matches);
+
+    // Streaming versions of Scan / IndexScan: call fn(rid, row) for each row
+    // and stop as soon as fn returns false (LIMIT). Same locks. fn runs with no
+    // page latch held.
+    using RowFn = std::function<bool(RID, const Row&)>;
+    void ScanEach(Transaction* txn, TableInfo* table, const RowFn& fn);
+    void IndexScanEach(Transaction* txn, IndexInfo* index, const std::vector<Value>& lo, const std::vector<Value>& hi,
+                       const RowFn& fn);
 
     // The row at `rid`, or nullopt.
     std::optional<Row> Get(Transaction* txn, TableInfo* table, RID rid);
