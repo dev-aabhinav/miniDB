@@ -3,10 +3,11 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M2 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
-> extendible hashing) now has a write-ahead log, transactions with commit/abort, checkpoints and
-> ARIES-style crash recovery, verified by 2,000 random `kill -9` crashes. Concurrency, locking, tables,
-> SQL, the API, the dashboard and deployment are in progress.
+> **Status: M3 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
+> crash recovery, and is now thread-safe: page latches, B+ tree latch crabbing (optimistic first), and
+> crash recovery verified with 4 threads running at once (2,000 random kills). Locking/isolation, tables, SQL, the API,
+> the dashboard and deployment are in progress.
 > Live demo: not deployed yet.
 
 ## Features
@@ -19,7 +20,7 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | Extendible hash index | done |
 | Write-ahead log, checkpoints, ARIES-style crash recovery (analysis, redo, undo, CLRs) | done |
 | Transactions: begin / commit (fsync) / abort (rollback) | done (no isolation until M4) |
-| Thread-safe buffer pool, page latches, B+ tree latch crabbing | planned (M3) |
+| Thread-safe buffer pool, page latches, B+ tree latch crabbing (optimistic + pessimistic) | done (does not scale yet: see benchmarks) |
 | Transactions with strict 2PL and deadlock detection | planned (M4) |
 | Slotted-page tables, catalog, secondary indexes | planned (M5) |
 | Mini SQL with `EXPLAIN` | planned (M6) |
@@ -76,12 +77,23 @@ commands and machine specs are in [`bench/results/`](bench/results/).
 |---|---|
 | Random `kill -9` crashes, every recovery checked for exact committed data + valid B+ tree | 1,000 / 1,000 passed |
 | Same, plus a simulated power loss (random cut of the unsynced log tail) | 1,000 / 1,000 passed |
+| Random `kill -9` with 4 threads writing concurrently (exact per-thread check) | 1,000 / 1,000 passed ([results](bench/results/crash_test_threads_2026-12-09.md)) |
+| Same with 4 threads + simulated power loss | 1,000 / 1,000 passed |
 | Recovery time in those runs (median / p99) | 1.15 ms / 3.20 ms (kill only) |
 | Recovery time, 8.0 MB of log after the checkpoint, nothing flushed, 1,000-op loser | 67.8 ms |
 | Recovery time, 71.0 MB of log after the checkpoint, same setup | 388.0 ms |
 | Log volume per random B+ tree insert (byte-range page logging) | 7,170 bytes |
 
-Throughput, latency, concurrency and SQL benchmarks: not measured yet. Index-only results from the
+**Concurrency** ([`concurrency_2026-12-09.md`](bench/results/concurrency_2026-12-09.md), B+ tree in memory, no logging)
+
+| Measurement | Result |
+|---|---|
+| B+ tree ops/sec, 1 thread (read-heavy / mixed / write-heavy, optimistic) | 1.89M / 1.62M / 1.76M |
+| Same with 4 threads | 412k / 318k / 263k (slower: see next row) |
+| Buffer pool alone, page accesses/sec, 1 -> 2 threads | 22.6M -> 2.25M (single pool mutex) |
+| Optimistic vs pessimistic latch crabbing at 4 threads | 1.9x / 3.8x / 2.4x faster |
+
+Throughput with logging and SQL benchmarks: not measured yet. Index-only results from the
 original engine (before the page-LSN layout change) are kept in `bench/results/` with their dates.
 
 ## Repository map
