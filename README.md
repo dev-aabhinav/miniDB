@@ -3,7 +3,7 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M9 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> **Status: M10 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
 > extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
 > crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
 > strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
@@ -17,8 +17,10 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 > recovery. M8 added the web dashboard: a query console, the B+ tree drawn live with an animated search,
 > the buffer pool and log, the crash lab, and a load test with latency percentiles. M9 stopped read-only
 > transactions from writing to the log (reads went from ~11,000 to ~70,000 per second, p99 from ~2 ms to
-> ~0.17 ms) and made the log shrink at checkpoints (1.59 GB after setup -> 76 bytes). Deployment is next.
-> Live demo: not deployed yet.
+> ~0.17 ms) and made the log shrink at checkpoints (1.59 GB after setup -> 76 bytes). M10 made it deployable: a
+> Docker image (amd64 and arm64), Caddy for HTTPS, an automatic build-test-deploy pipeline with rollback, for an
+> Oracle Cloud Always Free VM and Vercel ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
+> Live demo: not deployed yet (the cloud accounts are the owner's to create; every step is documented).
 
 ## Features
 
@@ -97,7 +99,12 @@ Dashboard (with the server above running):
 cd web && npm ci && npm run dev     # http://localhost:5173
 ```
 
-Docker: not available yet (M10).
+Docker (the production image; [deploy/](deploy/README.md) has the full stack with HTTPS):
+
+```bash
+docker build -f deploy/Dockerfile -t minidb .
+docker run -d -p 8080:8080 -v minidb-data:/data -e MINIDB_ALLOWED_ORIGIN=http://localhost:5173 minidb
+```
 
 ## Architecture
 
@@ -180,8 +187,8 @@ engine/   storage engine library (include/minidb, src), unit tests, tools
 bench/    benchmark programs and saved results (bench/results/)
 server/   HTTP API server, visitors, crash-lab worker (M7)
 web/      React dashboard (M8): src/, unit tests, e2e/ end-to-end tests
-deploy/   Dockerfile, supervisor, hosting config (M10)
-docs/     ARCHITECTURE.md, API.md, BENCHMARKS.md, ADRs, and (later) DEPLOYMENT, RUNBOOK, SYSTEM_DESIGN
+deploy/   Dockerfile, compose stack with Caddy, VM setup / deploy / backup scripts (M10)
+docs/     ARCHITECTURE.md, API.md, BENCHMARKS.md, DEPLOYMENT.md, RUNBOOK.md, ADRs, and (later) SYSTEM_DESIGN
 ```
 
 ## License

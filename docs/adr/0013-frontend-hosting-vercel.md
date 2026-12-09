@@ -29,3 +29,8 @@ environment variable (`VITE_API_URL`).
 The dashboard is static, so I put it on a CDN-backed static host with free HTTPS and kept the stateful
 engine on a separate container host. The price of two origins is CORS, which I restrict to the
 frontend's domain.
+
+## Outcome (M10)
+`web/vercel.json` sets the build (`npm ci`, `npm run build`, `dist/`), long caching for hashed assets and a few security
+headers; the project's Root Directory is `web`, and `VITE_API_URL` is set in the Vercel project. The Hobby plan is free
+and limited to personal, non-commercial use (Vercel's docs, checked 2026-12-09), which fits this portfolio project.

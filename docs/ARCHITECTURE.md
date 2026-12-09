@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M9 (read-only transactions without logging, log truncation, periodic checkpoints). Sections marked *planned* describe
+> **Version:** M10 (deployment: container, Caddy, CI deploys; see DEPLOYMENT.md). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -587,6 +587,12 @@ fresh `minidb_server` from `../build`).
 
 The server is built by default (`-DMINIDB_BUILD_SERVER=OFF` to skip it; CMake fetches cpp-httplib).
 Its tests (`server_tests`) start a real server on a free local port and run real crash-lab runs.
+
+## 7b. Deployment (M10)
+
+The server runs as one container (`deploy/Dockerfile`) behind Caddy on an Oracle Cloud VM; the dashboard is a static
+site on Vercel. CI builds and smoke-tests one image per commit and deploys it over SSH with automatic rollback
+(ADR 0038). Diagram, costs and steps: [DEPLOYMENT.md](DEPLOYMENT.md); operations: [RUNBOOK.md](RUNBOOK.md).
 
 ## 8. Decisions
 

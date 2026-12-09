@@ -13,7 +13,7 @@
 | [0009](0009-frontend-react-typescript-vite.md) | Frontend: React + TypeScript + Vite | Accepted |
 | [0010](0010-tree-drawing-d3.md) | Tree drawing: d3-hierarchy + React SVG | Accepted |
 | [0011](0011-charts-recharts.md) | Charts: Recharts | Accepted |
-| [0012](0012-backend-hosting.md) | Backend hosting: Fly.io + volume | **Proposed** (price to confirm) |
+| [0012](0012-backend-hosting.md) | Backend hosting: Oracle Cloud Always Free VM | Accepted (M10) |
 | [0013](0013-frontend-hosting-vercel.md) | Frontend hosting: Vercel | Accepted |
 | [0014](0014-ci-github-actions.md) | CI/CD: GitHub Actions | Accepted |
 | [0015](0015-process-supervision.md) | In-container supervisor for the crash demo | Superseded by 0033 |
@@ -39,5 +39,6 @@
 | [0035](0035-load-test-in-the-server.md) | The load test runs inside the server, bounded | Accepted |
 | [0036](0036-dashboard-data-flow.md) | Dashboard data flow: one event stream, polled snapshots, a token per tab | Accepted |
 | [0037](0037-read-only-transactions-and-log-truncation.md) | Read-only transactions write nothing; the log restarts at quiet checkpoints | Accepted |
+| [0038](0038-container-caddy-and-ssh-deploys.md) | One container behind Caddy on a VM; images from CI, deployed over SSH with rollback | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.
