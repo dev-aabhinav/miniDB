@@ -1,0 +1,52 @@
+# The production stack on the VM (M10, ADR 0038): the miniDB server and Caddy
+# in front of it. Caddy terminates HTTPS (certificates from Let's Encrypt,
+# renewed automatically) and forwards to the server on the private network;
+# only ports 80 and 443 are open to the internet.
+#
+#   cp .env.example .env    # then edit the domain and the dashboard origin
+#   docker compose up -d
+#
+# The database lives in the named volume minidb-data; it survives container
+# restarts, image upgrades and `docker compose down` (but not `down -v`).
+
+name: minidb   # fixed project name: volumes are always minidb_minidb-data etc.
+
+services:
+  minidb:
+    image: ${MINIDB_IMAGE:-ghcr.io/dev-aabhinav/minidb:latest}
+    restart: unless-stopped
+    init: true                      # a tiny init as PID 1: reaps any orphaned process
+    stop_grace_period: 30s          # time for the closing checkpoint before SIGKILL
+    environment:
+      MINIDB_ALLOWED_ORIGIN: ${MINIDB_ALLOWED_ORIGIN:?set the dashboard URL in .env}
+      MINIDB_BEHIND_PROXY: "1"      # client address = the last X-Forwarded-For entry (Caddy's)
+    volumes:
+      - minidb-data:/data
+    expose:
+      - "8080"                      # reachable by Caddy only, not published on the host
+    mem_limit: 512m                 # measured peak ~22 MB; a runaway process cannot take the VM down
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [minidb]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      MINIDB_DOMAIN: ${MINIDB_DOMAIN:?set the API domain in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data            # certificates: keep them, or Let's Encrypt rate limits apply
+      - caddy-config:/config
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+volumes:
+  minidb-data:
+  caddy-data:
+  caddy-config:

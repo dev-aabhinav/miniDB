@@ -1,0 +1,18 @@
+# Caddy in front of miniDB (M10). Caddy obtains and renews the HTTPS
+# certificate for the domain by itself.
+{$MINIDB_DOMAIN} {
+	# Server-Sent Events (/api/events) must reach the browser as they are
+	# written, not when a buffer fills: flush immediately.
+	reverse_proxy minidb:8080 {
+		flush_interval -1
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+	log {
+		output stdout
+		format console
+	}
+}

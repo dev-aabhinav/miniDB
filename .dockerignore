@@ -1,0 +1,12 @@
+# Only the sources the image needs reach the Docker build context.
+.git
+build*
+web
+docs
+deploy/*.env
+**/node_modules
+data
+*.db
+*.wal
+*.master
+*.log
