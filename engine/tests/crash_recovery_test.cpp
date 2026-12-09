@@ -31,7 +31,9 @@
 #include <fstream>
 
 #include "crash_workload.h"
+#include "minidb/table_manager.h"
 #include "minidb/transactional_tree.h"
+#include "table_test_util.h"
 
 namespace minidb {
 namespace {
@@ -293,6 +295,192 @@ TEST(CrashRecoveryTest, BankTransfersWithLocksSurviveKills) {
 
 TEST(CrashRecoveryTest, BankTransfersWithLocksSurviveKillsAndPowerLoss) {
     RunBankCrashLoop(Prefix("bank_power"), BankKills(), true, 4);
+}
+
+
+// ---------------------------------------------------------------
+// Tables with indexes + kill -9 (M5).
+//
+// "Orders" move money between each other: a transaction deletes two rows and
+// inserts two new rows (new ids) whose amounts add up to the same total.
+// Four threads, READ COMMITTED reads through an index, deadlock retries,
+// some rollbacks, some attempts to insert a duplicate id (UNIQUE index).
+// After every kill and recovery:
+//   - the number of rows and the sum of amounts are exactly as at the start
+//     (a half-applied transaction would break one of them);
+//   - the heap and both indexes agree entry for entry (CheckTableConsistency);
+//   - ids are unique (the UNIQUE index would otherwise be inconsistent).
+// ---------------------------------------------------------------
+
+struct TableShared {
+    std::atomic<std::uint64_t> committed;
+    std::atomic<std::uint64_t> durable_end;
+};
+
+Schema OrdersSchema() {
+    return Schema({Column::Integer("id", false), Column::Varchar("customer", 12, false), Column::Integer("amount", false)});
+}
+
+void RunTableCrashLoop(const std::string& prefix, int iterations, bool power_loss, std::uint64_t seed) {
+    constexpr int kRows = 40;
+    constexpr int kCustomers = 5;
+    constexpr std::int64_t kAmount = 100;
+    RemoveDatabaseFiles(prefix);
+    const std::string verify = prefix + "_verify";
+    {
+        Database db(prefix);
+        TableInfo* t = db.Catalog()->CreateTable("orders", OrdersSchema());
+        db.Catalog()->CreateIndex("orders_id", "orders", {"id"}, true);
+        db.Catalog()->CreateIndex("orders_customer", "orders", {"customer", "amount"}, false);
+        TableManager tm(db.Catalog(), db.Locks());
+        Transaction* txn = db.Begin();
+        for (int i = 0; i < kRows; ++i) {
+            tm.Insert(txn, t, {Value::Integer(i), Value::Varchar("c" + std::to_string(i % kCustomers)),
+                               Value::Integer(kAmount)});
+        }
+        db.Commit(txn);
+    }
+
+    auto* shared = static_cast<TableShared*>(::mmap(nullptr, sizeof(TableShared), PROT_READ | PROT_WRITE,
+                                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    new (shared) TableShared{};
+    {
+        std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
+        shared->durable_end.store(static_cast<std::uint64_t>(wal.tellg()));
+    }
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<int> delay_us(0, KillWindowUs());
+
+    for (int it = 0; it < iterations; ++it) {
+        std::uint64_t committed_before = shared->committed.load();
+        std::fflush(nullptr);
+        pid_t pid = ::fork();
+        if (pid == 0) {
+            DatabaseOptions o;
+            o.pool_frames = 64;
+            o.deadlock_detection_interval = std::chrono::milliseconds(5);
+            o.durable_observer = [shared](lsn_t end) { shared->durable_end.store(end); };
+            Database db(prefix, o);
+            TableInfo* t = db.Catalog()->GetTable("orders");
+            IndexInfo* by_customer = db.Catalog()->GetIndex("orders_customer");
+            TableManager tm(db.Catalog(), db.Locks());
+            auto worker = [&](int thread) {
+                std::mt19937_64 r(seed * 1000 + static_cast<std::uint64_t>(it) * 8 + static_cast<std::uint64_t>(thread));
+                // New ids: unique across threads and iterations (killed
+                // children never reuse a prefix).
+                std::int64_t next_id = (static_cast<std::int64_t>(it) * 8 + thread + 1) * 1'000'000'000LL;
+                while (true) {
+                    Transaction* txn = db.Begin(IsolationLevel::kReadCommitted);
+                    try {
+                        // Two rows, found through the index (no lock kept on
+                        // them: READ COMMITTED). Each must still be the same
+                        // row when deleted under its X lock (see Delete).
+                        std::vector<std::pair<RID, Row>> picked;
+                        for (int k = 0; k < 2; ++k) {
+                            Value c = Value::Varchar("c" + std::to_string(r() % kCustomers));
+                            auto rows = tm.IndexScan(txn, by_customer, {c}, {c});
+                            if (!rows.empty()) picked.push_back(rows[r() % rows.size()]);
+                        }
+                        bool ok = picked.size() == 2 && picked[0].first != picked[1].first;
+                        for (std::size_t k = 0; ok && k < 2; ++k) {
+                            std::optional<Row> gone = tm.Delete(txn, t, picked[k].first);
+                            ok = gone.has_value() && (*gone)[0] == picked[k].second[0];
+                        }
+                        if (!ok) {
+                            db.Abort(txn);   // someone got there first: try again
+                            continue;
+                        }
+                        std::int64_t a = picked[0].second[2].integer;
+                        std::int64_t b = picked[1].second[2].integer;
+                        std::int64_t x = static_cast<std::int64_t>(r() % 30);
+                        if (x > a) x = a;
+                        tm.Insert(txn, t, {Value::Integer(next_id++), Value::Varchar("c" + std::to_string(r() % kCustomers)),
+                                           Value::Integer(a - x)});
+                        std::int64_t last = next_id++;
+                        tm.Insert(txn, t, {Value::Integer(last), Value::Varchar("c" + std::to_string(r() % kCustomers)),
+                                           Value::Integer(b + x)});
+                        if (r() % 10 == 0) {
+                            // A duplicate id must be refused (and then the
+                            // whole transaction is rolled back).
+                            tm.Insert(txn, t, {Value::Integer(last), Value::Varchar("dup"), Value::Integer(0)});
+                            std::abort();   // not reached if the UNIQUE index works
+                        }
+                        if (r() % 8 == 0) {
+                            db.Abort(txn);
+                        } else {
+                            db.Commit(txn);
+                            ++shared->committed;
+                        }
+                    } catch (const TransactionAbortedError&) {
+                        db.Abort(txn);
+                    } catch (const DuplicateKeyError&) {
+                        db.Abort(txn);
+                    }
+                }
+            };
+            std::vector<std::thread> threads;
+            for (int k = 1; k < 4; ++k) threads.emplace_back(worker, k);
+            worker(0);
+            std::abort();
+        }
+
+        if (it % 2 == 1) {   // half the iterations: let something commit first
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (shared->committed.load() == committed_before && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(delay_us(rng)));
+        ::kill(pid, SIGKILL);
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+            << "iteration " << it << ": child died some other way (status " << status
+            << "; SIGABRT = a duplicate id was accepted or an exception escaped)";
+
+        if (power_loss) {
+            std::uint64_t durable = shared->durable_end.load();
+            std::ifstream wal(prefix + ".wal", std::ios::binary | std::ios::ate);
+            std::uint64_t size = static_cast<std::uint64_t>(wal.tellg());
+            wal.close();
+            std::uint64_t cut = size > durable ? std::uniform_int_distribution<std::uint64_t>(durable, size)(rng) : durable;
+            ASSERT_EQ(::truncate((prefix + ".wal").c_str(), static_cast<off_t>(cut)), 0);
+        }
+
+        CopyDatabaseFiles(prefix, verify);
+        {
+            Database db(verify);
+            TableInfo* t = db.Catalog()->GetTable("orders");
+            ASSERT_NE(t, nullptr);
+            ASSERT_EQ(tabletest::CheckTableConsistency(db, t), "") << "iteration " << it;
+            auto rows = t->heap->ScanAll();
+            std::int64_t sum = 0;
+            for (const auto& [rid, bytes] : rows) sum += DecodeRow(t->schema, bytes)[2].integer;
+            ASSERT_EQ(rows.size(), static_cast<std::size_t>(kRows)) << "iteration " << it;
+            ASSERT_EQ(sum, kRows * kAmount) << "iteration " << it;
+        }
+        RemoveDatabaseFiles(verify);
+    }
+    EXPECT_GT(shared->committed.load(), 0u);
+    std::printf("    [table crash test%s] %d kills, %llu transactions committed, rows, sum and indexes consistent every time\n",
+                power_loss ? ", power loss" : "", iterations,
+                static_cast<unsigned long long>(shared->committed.load()));
+    ::munmap(shared, sizeof(TableShared));
+    RemoveDatabaseFiles(prefix);
+}
+
+// MINIDB_TABLE_KILLS overrides the number of kills for long runs.
+int TableKills() {
+    const char* env = std::getenv("MINIDB_TABLE_KILLS");
+    return env != nullptr ? std::atoi(env) : 20;
+}
+
+TEST(CrashRecoveryTest, TablesWithIndexesSurviveKills) {
+    RunTableCrashLoop(Prefix("table"), TableKills(), false, 5);
+}
+
+TEST(CrashRecoveryTest, TablesWithIndexesSurviveKillsAndPowerLoss) {
+    RunTableCrashLoop(Prefix("table_power"), TableKills(), true, 6);
 }
 
 }  // namespace
