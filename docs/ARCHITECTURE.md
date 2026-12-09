@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M4 (transactions: strict 2PL, lock manager, isolation levels). Sections marked *planned* describe
+> **Version:** M5 (tables in slotted pages, catalog, secondary indexes on any columns). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -21,7 +21,7 @@ flowchart TD
     WEB["Web dashboard (React) - planned M8"] -->|HTTP JSON + SSE| API
     API["API server (cpp-httplib) - planned M7"] --> SQL
     SQL["SQL: lexer, parser, binder, planner, executors - planned M6"] --> CAT
-    CAT["Catalog + table heap (slotted pages) - planned M5"] --> TXN
+    CAT["Catalog, table heap (slotted pages), TableManager, secondary indexes - BUILT"] --> TXN
     TXN["Transactions: strict 2PL lock manager + TransactionalTree - BUILT"] --> IDX
     IDX["Indexes: B+ tree, extendible hash - BUILT"] --> BPM
     CAT --> BPM
@@ -46,7 +46,7 @@ enforceable in one place.
 | Replacer | `replacer.h`, `lru_replacer.*`, `lru_k_replacer.*` | Chooses a victim among *unpinned* frames. LRU is O(1) (list + hash map). LRU-K (K=2) evicts the frame whose 2nd-most-recent access is oldest; resists sequential flooding; O(log n) with ordered sets. |
 | BufferPoolManager | `buffer_pool_manager.*` | Fixed array of frames; page table (page id -> frame); free list; `FetchPage`, `NewPage`, `UnpinPage`, `FlushPage`, `DeletePage`; hit/miss counters. Not thread-safe yet (M3). |
 | PageGuard | `page_guard.h` | RAII wrapper: unpins the page automatically when it goes out of scope, so a forgotten `UnpinPage` cannot leak a pinned frame. |
-| B+ tree | `b_plus_tree_page.h`, `b_plus_tree.*` | Unique `int64 -> int64` index. Search, insert with splits, delete with borrow/merge, range iterator over the leaf chain. |
+| B+ tree | `b_plus_tree_page.h`, `b_plus_tree.*` | Unique keys -> `int64`. Keys are fixed-size byte strings per tree (1..256 bytes) compared with memcmp (M5, ADR 0025); an `int64` API encodes keys big-endian with the sign bit flipped. Search, insert with splits, delete with borrow/merge, range iterator over the leaf chain. |
 | Extendible hash | `hash_table_page.h`, `extendible_hash_table.*` | Point lookups; directory doubles and buckets split as the table grows. |
 | LRU cache (standalone) | `lru_cache.h` | Learning exercise kept from project3: a generic key/value LRU cache. Not used by the engine. |
 | Page header | `page_header.h` | First 8 bytes of every page: `page_lsn`, the LSN of the last logged change the page contains. |
@@ -61,6 +61,12 @@ enforceable in one place.
 | Concurrent B+ tree | `b_plus_tree.*` | Read crabbing; optimistic writes with pessimistic fallback; OP_END logged before latches are released. |
 | Lock manager | `lock_types.*`, `lock_manager.*` | IS/IX/S/X on trees and key values; FIFO queues with upgrades; waits-for graph deadlock detection (youngest victim). |
 | TransactionalTree | `transactional_tree.*` | Takes the locks each operation needs for the transaction's isolation level, then calls the B+ tree. |
+| Schema and rows | `schema.*`, `rid.h` | INTEGER and VARCHAR(n) columns with NULL; row format (null bitmap, fixed part, strings); RID = (page, slot). |
+| Index keys | `key_codec.*` | Column values -> memcmp-ordered key bytes, plus the RID (or zeros for UNIQUE) as suffix (ADR 0025). |
+| Slotted page | `slotted_page.*` | Variable-length rows; slots stay put while rows move (compaction); tombstones record the deleting transaction. |
+| Table heap | `table_heap.*` | A table's rows in a chain of slotted pages; logged insert/delete with logical undo by RID (ADR 0026). |
+| Catalog | `catalog.*` | Page 0 header + three system tables (`mdb_tables`, `mdb_columns`, `mdb_indexes`); CREATE TABLE / CREATE INDEX in their own transaction (ADR 0027). |
+| TableManager | `table_manager.*` | Insert / Delete / Get / Scan / IndexScan inside a transaction: keeps the heap and every index in step; table, row and unique-key locks (ADR 0028). |
 
 ## 4. Data flow: life of an index operation
 
@@ -233,7 +239,8 @@ sequenceDiagram
     R->>R: losers = transactions with no COMMIT or ABORT
     R->>L: REDO: scan again, for each PAGE_WRITE / CLR_PAGE
     R->>B: if page_lsn < record LSN, apply the after-image, set page_lsn
-    R->>R: UNDO: max-heap of each loser's next LSN, always undo the newest record
+    R->>R: UNDO 1: every loser's UNFINISHED operation first (its newest PAGE_WRITEs), physically
+    R->>R: UNDO 2: max-heap of each loser's next LSN, always undo the newest record
     alt PAGE_WRITE (operation never finished)
         R->>B: write the before-image, log CLR_PAGE(undo_next = prev_lsn)
     else OP_END (finished operation)
@@ -243,6 +250,35 @@ sequenceDiagram
     end
     R->>L: ABORT for each loser, force the log
     D->>D: take a checkpoint, then accept new work
+```
+Two rules found by the 4-thread crash tests in M5:
+- **The log found at open is fsynced before recovery uses it.** A killed process can leave log bytes that
+  reached the OS but were never synced; recovery would otherwise write data pages built from them, and a
+  later power loss could remove the records while the pages keep their effects.
+- **Unfinished operations are undone before any logical undo.** Physical undo is only safe while nobody
+  else has changed the page. During normal running nobody did (the operation held its latches until the
+  crash), but recovery's own logical undos are new operations that can borrow from or merge with that
+  page. One newest-first pass over all losers ran another loser's later logical undo first.
+
+### 4.6b Life of a row insert (M5)
+
+```mermaid
+sequenceDiagram
+    participant App as caller
+    participant TM as TableManager
+    participant LM as LockManager
+    participant H as TableHeap
+    participant I as each index (B+ tree)
+    App->>TM: Insert(txn, users, row)
+    TM->>TM: validate the row against the schema
+    TM->>LM: IX on the table, then read the index list
+    TM->>LM: X on each UNIQUE key value (hash)
+    TM->>H: Insert(row bytes): slotted page, PAGE_WRITE + OP_END(heap insert, RID)
+    TM->>LM: X on the new row (RID)
+    loop every index
+        TM->>I: Insert(encoded key + RID suffix -> RID): PAGE_WRITE(s) + OP_END
+    end
+    Note over TM,I: a UNIQUE conflict: remove what this statement added, then DuplicateKeyError
 ```
 
 ### 4.7 Life of a transaction with locks
@@ -286,6 +322,8 @@ until they hold the next one (crabbing).
 | Transaction manager mutex | `mutex` | table of running transactions, next id | each begin / commit / abort bookkeeping |
 | Lock manager mutex | `mutex` (+ one condition variable per lock queue) | lock queues, transactions' lock sets | each lock / unlock call; released while waiting |
 | Transaction locks (logical, M4) | lock manager | tree / key values for a transaction | until commit is durable or rollback finished |
+| Table locks (logical, M5) | lock manager | table (S for reads, IX for writes), rows (X by RID), unique key values (X) | as above; READ COMMITTED read locks: one statement |
+| Catalog latch | `shared_mutex` + DDL `mutex` | the in-memory table/index lists | shared per lookup; exclusive while DDL publishes |
 
 **Lock hierarchy** (always acquired in this order, never the reverse, so no cycle is possible):
 transaction locks (all taken before the operation starts) -> checkpoint latch -> hash directory latch ->
@@ -336,7 +374,9 @@ is the bottleneck: on its own it falls from 22.6M to 2.25M page accesses/s from 
 offset 0         4096        8192        ...   p*4096
        | page 0  | page 1    | page 2    | ... | page p |
 ```
-No file header yet; each index keeps its own header/meta page. A page's id is its index in the file.
+A page's id is its index in the file. **Page 0** (M5) is the database header:
+`page_lsn | "MDBCAT01" | first page of mdb_tables | of mdb_columns | of mdb_indexes`. Every other
+structure (tree, hash table, table heap) keeps its own header or first page, found through the catalog.
 
 ### 6.2 Page header (every page)
 
@@ -347,11 +387,12 @@ offset 0: page_lsn (uint64)    LSN of the last log record whose change this page
 ### 6.3 B+ tree pages (all 4096 bytes)
 
 ```
-PageHeader (8) | NodeHeader (16): type:int32 | size:int32 | next_leaf:int32 | reserved:int32
+PageHeader (8) | NodeHeader (16): type:int32 | size:int32 | next_leaf:int32 | key_size:int32
 
-Leaf     (254 entries):  8 + 16 | keys[254]: int64 | values[254]: int64       = 24 + 4064 = 4088
-Internal (339 children): 8 + 16 | keys[339]: int64 | children[339]: page_id   = 24 + 4068 = 4092
-TreeHeaderPage: page_lsn | root_page_id | leaf_max_size | internal_max_size
+Leaf:      24 | keys[cap * key_size] | values[cap]: int64      cap = (4096 - 24) / (key_size + 8)
+Internal:  24 | keys[cap * key_size] | children[cap]: page_id  cap = (4096 - 24) / (key_size + 4)
+           (8-byte keys: 254 entries per leaf, 339 children per internal node, as before M5)
+TreeHeaderPage: page_lsn | root_page_id | leaf_max_size | internal_max_size | key_size
 ```
 Keys and values are separate arrays so binary search only touches the keys (fewer cache lines).
 Node structs are read directly from the page buffer; `static_assert`s check they fit in 4 KB and
@@ -381,6 +422,8 @@ payload by type:
   PAGE_WRITE            page_id:i32 | offset:u16 | len:u16 | before[len] | after[len]
   CLR_PAGE              page_id:i32 | offset:u16 | len:u16 | undo_next:u64 | after[len]
   OP_END                op:u8 | pad:1 | key_len:u16 | op_page:i32 | value:i64 | undo_next:u64 | key[key_len]
+                        op 1/2 = tree insert/remove (op_page = tree header page, key = key bytes)
+                        op 3/4 = heap insert/delete (op_page = row's page, value = slot, no key)
   CLR                   undo_next:u64
   CHECKPOINT            next_txn_id:u64 | count:u32 | (txn_id:u64, last_lsn:u64) x count
 ```
@@ -394,9 +437,23 @@ size, a bad CRC, or leftover bytes ends the valid log.
 ```
 Replaced atomically (temp file, fsync, rename, fsync directory).
 
-### 6.7 Planned formats
-- **Slotted page (M5):** header, slot array growing forward, row bytes growing backward from the
-  end of the page, free space in the middle.
+### 6.7 Slotted (table heap) pages (M5)
+
+```
+page_lsn (8) | page_type = 3 (4) | next_page (4) | num_slots (2) | free_end (2) | reserved (4)
+slot array from byte 24: (offset:u16, length:u16) per slot; offset 0 = free slot
+rows from free_end to 4096: [deleted_by:u64][row bytes]; deleted_by 0 = live, else the deleting txn
+row bytes: null bitmap | fixed part (INTEGER 8 bytes; VARCHAR offset:u16 + length:u16) | strings
+```
+Largest row: 4060 bytes. A RID is (page, slot) and never changes for the row's life.
+
+### 6.8 Index keys (M5)
+
+```
+per key column: 0x00 (NULL) or 0x01, then INTEGER: 8 bytes big-endian, sign bit flipped
+                                         VARCHAR(n): n bytes, padded with 0x00
+suffix: 8 bytes, the RID (non-unique), or zeros (UNIQUE, unless a key column is NULL)
+```
 
 ## 7. Build and test
 

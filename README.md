@@ -3,12 +3,13 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M4 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> **Status: M5 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
 > extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
-> crash recovery, and is now thread-safe: page latches, B+ tree latch crabbing (optimistic first), and
-> crash recovery verified with 4 threads running at once (2,000 random kills). Transactions are isolated with
-> strict two-phase locking, deadlock detection and three isolation levels. Tables, SQL, the API, the
-> dashboard and deployment are in progress.
+> crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
+> strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
+> slotted pages, a crash-safe catalog, and secondary indexes (unique or not) on any columns. Stress
+> testing in M5 found and fixed two rare recovery bugs in the multi-threaded crash scenario (details
+> in the benchmarks section). SQL, the API, the dashboard and deployment are in progress.
 > Live demo: not deployed yet.
 
 ## Features
@@ -23,7 +24,9 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | Transactions: begin / commit (fsync) / abort (rollback) | done |
 | Thread-safe buffer pool, page latches, B+ tree latch crabbing (optimistic + pessimistic) | done (does not scale yet: see benchmarks) |
 | Strict 2PL lock manager (IS/IX/S/X, FIFO, upgrades), deadlock detection, 3 isolation levels | done |
-| Slotted-page tables, catalog, secondary indexes | planned (M5) |
+| Tables: INTEGER / VARCHAR(n) / NULL, rows in slotted pages, logged with rollback by row id | done |
+| Catalog in system tables (page 0), CREATE TABLE / CREATE INDEX | done |
+| Secondary indexes on any columns (composite, UNIQUE), index scans with prefix ranges | done |
 | Mini SQL with `EXPLAIN` | planned (M6) |
 | HTTP API + live event stream | planned (M7) |
 | Web dashboard (query console, tree view, buffer pool, crash test, performance) | planned (M8) |

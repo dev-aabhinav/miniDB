@@ -26,5 +26,9 @@
 | [0022](0022-btree-latch-crabbing.md) | B+ tree latch crabbing, optimistic first | Accepted |
 | [0023](0023-hash-table-concurrency.md) | Hash table: directory latch + bucket latches | Accepted |
 | [0024](0024-lock-granularity-and-isolation-levels.md) | Lock granularity, protocol, isolation levels | Accepted |
+| [0025](0025-index-keys-as-memcmp-ordered-bytes.md) | Index keys: fixed-size memcmp-ordered bytes | Accepted |
+| [0026](0026-table-heap-slotted-pages-and-tombstones.md) | Table heap: slotted pages, tombstones, undo by RID | Accepted |
+| [0027](0027-catalog-in-system-tables.md) | Catalog in system tables; DDL in its own transaction | Accepted |
+| [0028](0028-table-locking-and-unique-keys.md) | Table locking and unique-key locks | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.
