@@ -300,6 +300,50 @@ IndexInfo* Catalog::CreateIndex(const std::string& name, const std::string& tabl
 }
 
 
+void Catalog::DropTable(const std::string& name) {
+    std::lock_guard<std::mutex> ddl(ddl_mu_);
+    TableInfo* table = GetTable(name);
+    if (table == nullptr) {
+        throw std::invalid_argument("no table '" + name + "'");
+    }
+    InTransaction(db_, [&](Transaction* txn) {
+        // Wait until nobody uses the table; keep everyone out until the commit.
+        db_->Locks()->Lock(txn, table->LockId(), LockMode::kExclusive);
+
+        // Its rows in the three system tables.
+        auto delete_where = [&](TableHeap* heap, const Schema& schema, std::size_t id_column) {
+            for (const auto& [rid, bytes] : heap->ScanAll()) {
+                if (DecodeRow(schema, bytes)[id_column].integer == table->id) heap->Delete(rid, txn);
+            }
+        };
+        delete_where(sys_tables_.get(), TablesSchema(), 0);
+        delete_where(sys_columns_.get(), ColumnsSchema(), 0);
+        delete_where(sys_indexes_.get(), IndexesSchema(), 2);
+
+        // Unpublish before the commit releases the lock (as CreateIndex
+        // publishes before it): whoever gets the table lock next finds the
+        // flag set.
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        table->dropped = true;
+        for (auto it = indexes_.begin(); it != indexes_.end();) {
+            if ((*it)->table == table) {
+                dropped_indexes_.push_back(std::move(*it));
+                it = indexes_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = tables_.begin(); it != tables_.end(); ++it) {
+            if (it->get() == table) {
+                dropped_tables_.push_back(std::move(*it));
+                tables_.erase(it);
+                break;
+            }
+        }
+    });
+}
+
+
 TableInfo* Catalog::GetTable(std::string_view name) const {
     std::shared_lock<std::shared_mutex> lock(mu_);
     for (const auto& t : tables_) {

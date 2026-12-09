@@ -167,9 +167,10 @@ TEST(SqlParserTest, ErrorMessagesSayWhatAndWhere) {
     EXPECT_EQ(ErrorOf("CREATE TABLE t (a TEXT)"), "expected a column type (INTEGER or VARCHAR(n)), found 'text' at line 1, column 19");
     EXPECT_EQ(ErrorOf("CREATE TABLE t (a VARCHAR(0))"), "VARCHAR length must be 1..200 at line 1, column 27");
     EXPECT_EQ(ErrorOf("SELECT * FROM t WHERE a = 1 2"), "expected ';' or end of input, found 2 at line 1, column 29");
-    EXPECT_EQ(ErrorOf("DROP TABLE t"),
-              "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, BEGIN, COMMIT, ROLLBACK, ANALYZE, "
-              "EXPLAIN), found 'drop' at line 1, column 1");
+    EXPECT_EQ(ErrorOf("TRUNCATE t"),
+              "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT, ROLLBACK, "
+              "ANALYZE, EXPLAIN), found 'truncate' at line 1, column 1");
+    EXPECT_EQ(std::get<DropTableStmt>(Parse("DROP TABLE users;").body).table, "users");
     EXPECT_EQ(ErrorOf("EXPLAIN COMMIT"), "EXPLAIN works on SELECT, INSERT, UPDATE and DELETE at line 1, column 1");
     EXPECT_EQ(ErrorOf("SELECT a FROM t\nORDER a"), "expected BY, found 'a' at line 2, column 7");
 }

@@ -140,6 +140,7 @@ double Planner::Selectivity(const BoundExpr& c, const TableStats& st) const {
 
 
 TableInfo* Planner::LookupTable(const std::string& name) const {
+    if (ctx_->resolve_table) return ctx_->resolve_table(name);
     TableInfo* t = catalog_->GetTable(name);
     if (t == nullptr) throw QueryError("no table '" + name + "'");
     return t;

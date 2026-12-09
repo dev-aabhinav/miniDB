@@ -32,6 +32,8 @@
 // at most kMaxKeySize (256) bytes.
 
 #include <cstddef>
+#include <optional>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -61,6 +63,16 @@ public:
     std::string UpperBound(const std::vector<Value>& values) const;
 
     const std::vector<std::size_t>& KeyColumns() const { return key_columns_; }
+
+    // The inverse of Encode, for display (the dashboard's tree view): the
+    // key column values and the RID suffix (nullopt when it is the UNIQUE
+    // index's zero suffix). Range bounds (0x00 / 0xFF fills) decode to
+    // values too, but meaningless ones.
+    struct Decoded {
+        std::vector<Value> values;
+        std::optional<RID> rid;
+    };
+    Decoded Decode(std::string_view key) const;
 
 private:
     void AppendColumn(std::string* out, std::size_t key_pos, const Value& v) const;

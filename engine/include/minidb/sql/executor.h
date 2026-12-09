@@ -23,6 +23,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -41,6 +42,10 @@ namespace sql {
 struct ExecContext {
     Transaction* txn = nullptr;
     TableManager* tables = nullptr;
+    // How table names in the query map to tables (M7: a visitor's own tables
+    // first, then the shared ones). Unset: the catalog's names as they are.
+    // Throws QueryError for a name the session may not read.
+    std::function<TableInfo*(const std::string&)> resolve_table;
 };
 
 class Executor {

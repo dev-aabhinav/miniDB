@@ -5,6 +5,7 @@
 
 #include "minidb/lock_manager.h"
 #include "minidb/sql/binder.h"
+#include "minidb/sql/deadline.h"
 #include "minidb/sql/lexer.h"
 #include "minidb/sql/parser.h"
 #include "minidb/sql/planner.h"
@@ -60,8 +61,61 @@ std::string QueryResult::Format() const {
 }
 
 
-Session::Session(Database* db, IsolationLevel default_isolation)
-    : db_(db), tables_(db->Catalog(), db->Locks()), default_isolation_(default_isolation) {}
+Session::Session(Database* db, IsolationLevel default_isolation, SessionPolicy policy)
+    : db_(db), tables_(db->Catalog(), db->Locks()), default_isolation_(default_isolation),
+      policy_(std::move(policy)) {}
+
+
+namespace {
+
+void ReplaceAll(std::string* s, const std::string& from, const std::string& to) {
+    for (std::size_t pos = s->find(from); pos != std::string::npos; pos = s->find(from, pos + to.size())) {
+        s->replace(pos, from.size(), to);
+    }
+}
+
+bool HasVisitorPrefix(const std::string& name) { return name.rfind("v_", 0) == 0; }
+
+}  // namespace
+
+
+void Session::HidePrefix(QueryResult* r) const {
+    if (policy_.table_prefix.empty()) return;
+    for (std::string* text : {&r->error, &r->message, &r->plan}) ReplaceAll(text, policy_.table_prefix, "");
+    for (std::string& c : r->columns) ReplaceAll(&c, policy_.table_prefix, "");
+}
+
+
+std::string Session::InternalName(const std::string& name) const {
+    if (policy_.table_prefix.empty()) return name;
+    if (HasVisitorPrefix(name)) throw QueryError("names starting with v_ are reserved");
+    return policy_.table_prefix + name;
+}
+
+
+std::size_t Session::OwnTableCount() const {
+    std::size_t n = 0;
+    for (TableInfo* t : db_->Catalog()->Tables()) n += t->name.rfind(policy_.table_prefix, 0) == 0;
+    return n;
+}
+
+
+TableInfo* Session::ResolveTable(const std::string& name, bool for_write) const {
+    Catalog* catalog = db_->Catalog();
+    const std::string& prefix = policy_.table_prefix;
+    if (!prefix.empty()) {
+        if (HasVisitorPrefix(name)) throw QueryError("no table '" + name + "'");   // others' internals
+        if (TableInfo* own = catalog->GetTable(prefix + name)) return own;
+    }
+    TableInfo* t = catalog->GetTable(name);
+    if (t == nullptr || (!prefix.empty() && HasVisitorPrefix(t->name))) {
+        throw QueryError("no table '" + name + "'");
+    }
+    if (for_write && policy_.shared_tables_read_only) {
+        throw QueryError("table '" + name + "' is shared and read-only: CREATE TABLE your own to write");
+    }
+    return t;
+}
 
 
 Session::~Session() {
@@ -80,12 +134,14 @@ QueryResult Session::Execute(std::string_view sql) {
     QueryResult r;
     try {
         Statement stmt = Parse(sql);
+        StatementDeadline deadline(policy_.statement_timeout);
         r = Run(stmt);
     } catch (const SqlError& e) {
         r = Error(e.what());
         r.error_line = e.Line();
         r.error_column = e.Column();
     }
+    HidePrefix(&r);
     r.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     return r;
 }
@@ -105,7 +161,12 @@ std::vector<QueryResult> Session::ExecuteScript(std::string_view sql) {
     }
     for (const Statement& s : stmts) {
         auto start = Clock::now();
-        QueryResult r = Run(s);
+        QueryResult r;
+        {
+            StatementDeadline deadline(policy_.statement_timeout);
+            r = Run(s);
+        }
+        HidePrefix(&r);
         r.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         out.push_back(r);
         if (!r.ok) break;
@@ -140,22 +201,34 @@ QueryResult Session::Run(const Statement& stmt) {
     }
 
     // ---- DDL and ANALYZE: outside transactions ----
-    if (Is<CreateTableStmt>(stmt) || Is<CreateIndexStmt>(stmt)) {
+    if (Is<CreateTableStmt>(stmt) || Is<CreateIndexStmt>(stmt) || Is<DropTableStmt>(stmt)) {
         if (txn_ != nullptr) {
-            return Error("CREATE cannot run inside a transaction (it commits on its own): COMMIT or ROLLBACK first");
+            return Error(std::string(Is<DropTableStmt>(stmt) ? "DROP" : "CREATE") +
+                         " cannot run inside a transaction (it commits on its own): COMMIT or ROLLBACK first");
         }
         try {
             QueryResult r;
             if (Is<CreateTableStmt>(stmt)) {
                 const auto& c = std::get<CreateTableStmt>(stmt.body);
-                db_->Catalog()->CreateTable(c.table, Schema(c.columns));
+                if (policy_.max_tables > 0 && OwnTableCount() >= policy_.max_tables) {
+                    return Error("you can have at most " + std::to_string(policy_.max_tables) +
+                                 " tables: DROP TABLE one first");
+                }
+                db_->Catalog()->CreateTable(InternalName(c.table), Schema(c.columns));
                 r.message = "CREATE TABLE";
-            } else {
+            } else if (Is<CreateIndexStmt>(stmt)) {
                 const auto& c = std::get<CreateIndexStmt>(stmt.body);
-                db_->Catalog()->CreateIndex(c.index, c.table, c.columns, c.unique);
+                TableInfo* t = ResolveTable(c.table, true);
+                db_->Catalog()->CreateIndex(InternalName(c.index), t->name, c.columns, c.unique);
                 r.message = "CREATE INDEX";
+            } else {
+                TableInfo* t = ResolveTable(std::get<DropTableStmt>(stmt.body).table, true);
+                db_->Catalog()->DropTable(t->name);
+                r.message = "DROP TABLE";
             }
             return r;
+        } catch (const QueryError& e) {
+            return Error(e.what());
         } catch (const DuplicateKeyError& e) {
             return Error(e.what());
         } catch (const std::invalid_argument& e) {
@@ -167,12 +240,19 @@ QueryResult Session::Run(const Statement& stmt) {
     if (Is<AnalyzeStmt>(stmt)) {
         const auto& a = std::get<AnalyzeStmt>(stmt.body);
         QueryResult r;
-        if (a.table.empty()) {
-            for (TableInfo* t : db_->Catalog()->Tables()) db_->Stats()->Analyze(t);
-        } else {
-            TableInfo* t = db_->Catalog()->GetTable(a.table);
-            if (t == nullptr) return Error("no table '" + a.table + "'");
-            db_->Stats()->Analyze(t);
+        try {
+            if (a.table.empty()) {
+                // Every table this session can see (not other visitors').
+                for (TableInfo* t : db_->Catalog()->Tables()) {
+                    bool visible = policy_.table_prefix.empty() || !HasVisitorPrefix(t->name) ||
+                                   t->name.rfind(policy_.table_prefix, 0) == 0;
+                    if (visible) db_->Stats()->Analyze(t);
+                }
+            } else {
+                db_->Stats()->Analyze(ResolveTable(a.table, false));
+            }
+        } catch (const QueryError& e) {
+            return Error(e.what());
         }
         r.message = "ANALYZE";
         return r;
@@ -219,7 +299,7 @@ QueryResult Session::RunInTransaction(const Statement& stmt) {
 
 
 QueryResult Session::RunSelect(const SelectStmt& s, const Statement& stmt, Transaction* txn) {
-    ExecContext ctx{txn, &tables_};
+    ExecContext ctx{txn, &tables_, [this](const std::string& name) { return ResolveTable(name, false); }};
     Planner planner(&ctx, db_->Catalog(), db_->Stats());
     Plan plan = planner.PlanSelect(s);
     QueryResult r;
@@ -230,14 +310,20 @@ QueryResult Session::RunSelect(const SelectStmt& s, const Statement& stmt, Trans
     }
     plan.root->Open();
     Row row;
-    while (plan.root->Next(&row)) r.rows.push_back(row);
-    r.affected = static_cast<std::int64_t>(r.rows.size());
     if (stmt.explain_analyze) {
+        while (plan.root->Next(&row)) ++r.affected;   // counted, not kept
         r.plan = plan.root->Explain(true);
         r.message = "EXPLAIN ANALYZE (" + std::to_string(r.affected) + " rows)";
-        r.rows.clear();
         return r;
     }
+    while (plan.root->Next(&row)) {
+        if (policy_.max_result_rows > 0 && r.rows.size() >= policy_.max_result_rows) {
+            r.truncated = true;   // stop pulling: the rest is not computed at all
+            break;
+        }
+        r.rows.push_back(row);
+    }
+    r.affected = static_cast<std::int64_t>(r.rows.size());
     r.columns = plan.columns;
     r.message = "SELECT " + std::to_string(r.affected);
     return r;
@@ -245,8 +331,7 @@ QueryResult Session::RunSelect(const SelectStmt& s, const Statement& stmt, Trans
 
 
 QueryResult Session::RunInsert(const InsertStmt& s, const Statement& stmt, Transaction* txn) {
-    TableInfo* table = db_->Catalog()->GetTable(s.table);
-    if (table == nullptr) throw QueryError("no table '" + s.table + "'");
+    TableInfo* table = ResolveTable(s.table, true);
     const Schema& schema = table->schema;
 
     // Target positions: the listed columns, or all in schema order.
@@ -289,8 +374,15 @@ QueryResult Session::RunInsert(const InsertStmt& s, const Statement& stmt, Trans
         r.message = "EXPLAIN";
         return r;
     }
+    if (policy_.max_rows_per_table > 0 &&
+        db_->Stats()->Get(table).rows + static_cast<std::int64_t>(rows.size()) > policy_.max_rows_per_table) {
+        throw QueryError("a table can hold at most " + std::to_string(policy_.max_rows_per_table) + " rows here");
+    }
     auto start = Clock::now();
-    for (const Row& row : rows) tables_.Insert(txn, table, row);
+    for (const Row& row : rows) {
+        CheckDeadline();
+        tables_.Insert(txn, table, row);
+    }
     db_->Stats()->NoteChange(table, static_cast<std::int64_t>(rows.size()));
     r.affected = static_cast<std::int64_t>(rows.size());
     r.message = "INSERT " + std::to_string(r.affected);
@@ -303,12 +395,11 @@ QueryResult Session::RunInsert(const InsertStmt& s, const Statement& stmt, Trans
 
 
 QueryResult Session::RunDelete(const DeleteStmt& s, const Statement& stmt, Transaction* txn) {
-    TableInfo* table = db_->Catalog()->GetTable(s.table);
-    if (table == nullptr) throw QueryError("no table '" + s.table + "'");
+    TableInfo* table = ResolveTable(s.table, true);
     Scope scope{{table->name, table, 0}};
     BoundExprPtr where = s.where ? BindCondition(*s.where, scope, "WHERE") : nullptr;
 
-    ExecContext ctx{txn, &tables_};
+    ExecContext ctx{txn, &tables_, nullptr};   // the table is already resolved
     Planner planner(&ctx, db_->Catalog(), db_->Stats());
     ExecutorPtr access = planner.PlanTableAccess(table, where.get());
     QueryResult r;
@@ -325,6 +416,7 @@ QueryResult Session::RunDelete(const DeleteStmt& s, const Statement& stmt, Trans
     Row row;
     while (access->Next(&row)) rids.push_back(access->CurrentRid());
     for (RID rid : rids) {
+        CheckDeadline();
         // Re-checked under the row's X lock: it may have changed since the
         // scan saw it (READ COMMITTED), or its slot may hold another row now.
         auto still = [&](const Row& current) { return where == nullptr || IsTrue(*where, current); };
@@ -338,8 +430,7 @@ QueryResult Session::RunDelete(const DeleteStmt& s, const Statement& stmt, Trans
 
 
 QueryResult Session::RunUpdate(const UpdateStmt& s, const Statement& stmt, Transaction* txn) {
-    TableInfo* table = db_->Catalog()->GetTable(s.table);
-    if (table == nullptr) throw QueryError("no table '" + s.table + "'");
+    TableInfo* table = ResolveTable(s.table, true);
     const Schema& schema = table->schema;
     Scope scope{{table->name, table, 0}};
     BoundExprPtr where = s.where ? BindCondition(*s.where, scope, "WHERE") : nullptr;
@@ -359,7 +450,7 @@ QueryResult Session::RunUpdate(const UpdateStmt& s, const Statement& stmt, Trans
         sets.emplace_back(*pos, std::move(e));
     }
 
-    ExecContext ctx{txn, &tables_};
+    ExecContext ctx{txn, &tables_, nullptr};   // the table is already resolved
     Planner planner(&ctx, db_->Catalog(), db_->Stats());
     ExecutorPtr access = planner.PlanTableAccess(table, where.get());
     QueryResult r;
@@ -377,6 +468,7 @@ QueryResult Session::RunUpdate(const UpdateStmt& s, const Statement& stmt, Trans
     Row row;
     while (access->Next(&row)) rids.push_back(access->CurrentRid());
     for (RID rid : rids) {
+        CheckDeadline();
         auto still = [&](const Row& current) { return where == nullptr || IsTrue(*where, current); };
         std::optional<Row> old = tables_.DeleteIf(txn, table, rid, still);
         if (!old) continue;

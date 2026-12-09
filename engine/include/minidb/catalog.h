@@ -26,6 +26,7 @@
 // writers lock the table before reading its index list, so every writer that
 // gets in after the build sees the new index and maintains it.
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -57,6 +58,10 @@ struct IndexInfo;
 struct TableInfo {
     std::int64_t id = 0;
     std::string name;
+    // Set by DropTable. The object itself is never freed (a statement that
+    // looked the table up just before the drop may still hold a pointer);
+    // TableManager refuses to work on a dropped table.
+    std::atomic<bool> dropped{false};
     Schema schema;
     std::unique_ptr<TableHeap> heap;
 
@@ -99,6 +104,12 @@ public:
     IndexInfo* CreateIndex(const std::string& name, const std::string& table,
                            const std::vector<std::string>& columns, bool unique);
 
+    // Removes a table and its indexes from the catalog, in its own
+    // transaction, after waiting (X lock) for every running transaction that
+    // uses it. Throws std::invalid_argument if there is no such table.
+    // The table's pages are not reused (miniDB has no free-space map yet).
+    void DropTable(const std::string& name);
+
     // nullptr if there is none.
     TableInfo* GetTable(std::string_view name) const;
     IndexInfo* GetIndex(std::string_view name) const;
@@ -126,6 +137,8 @@ private:
     mutable std::shared_mutex mu_;       // guards everything below
     std::vector<std::unique_ptr<TableInfo>> tables_;
     std::vector<std::unique_ptr<IndexInfo>> indexes_;
+    std::vector<std::unique_ptr<TableInfo>> dropped_tables_;    // kept alive, see TableInfo::dropped
+    std::vector<std::unique_ptr<IndexInfo>> dropped_indexes_;
     std::int64_t next_table_id_ = 1;
     std::int64_t next_index_id_ = 1;
 };

@@ -70,6 +70,10 @@ struct CreateIndexStmt {
     bool unique = false;
 };
 
+struct DropTableStmt {
+    std::string table;
+};
+
 struct InsertStmt {
     std::string table;
     std::vector<std::string> columns;             // empty: all, in schema order
@@ -124,8 +128,8 @@ struct AnalyzeStmt {
     std::string table;                            // "" = all tables
 };
 
-using StatementBody = std::variant<CreateTableStmt, CreateIndexStmt, InsertStmt, SelectStmt, UpdateStmt,
-                                   DeleteStmt, BeginStmt, CommitStmt, RollbackStmt, AnalyzeStmt>;
+using StatementBody = std::variant<CreateTableStmt, CreateIndexStmt, DropTableStmt, InsertStmt, SelectStmt,
+                                   UpdateStmt, DeleteStmt, BeginStmt, CommitStmt, RollbackStmt, AnalyzeStmt>;
 
 struct Statement {
     StatementBody body;

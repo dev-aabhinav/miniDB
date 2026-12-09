@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "minidb/sql/deadline.h"
+
 namespace minidb {
 namespace sql {
 
@@ -49,6 +51,7 @@ void Executor::Open() {
 
 
 bool Executor::Next(Row* row) {
+    CheckDeadline();
     auto start = Clock::now();
     bool got = DoNext(row);
     actual_ms += Ms(start);
@@ -93,6 +96,7 @@ void SeqScanExecutor::DoOpen() {
     rows_.clear();
     pos_ = 0;
     ctx_->tables->ScanEach(ctx_->txn, table_, [&](RID rid, const Row& row) {
+        CheckDeadline();
         if (!filter_ || IsTrue(*filter_, row)) rows_.emplace_back(rid, row);
         return budget_ < 0 || static_cast<std::int64_t>(rows_.size()) < budget_;
     });
@@ -124,6 +128,7 @@ void IndexScanExecutor::DoOpen() {
     rows_.clear();
     pos_ = 0;
     ctx_->tables->IndexScanEach(ctx_->txn, index_, lo_, hi_, [&](RID rid, const Row& row) {
+        CheckDeadline();
         if (!filter_ || IsTrue(*filter_, row)) rows_.emplace_back(rid, row);
         return budget_ < 0 || static_cast<std::int64_t>(rows_.size()) < budget_;
     });
@@ -191,6 +196,7 @@ bool NestedLoopJoinExecutor::DoNext(Row* row) {
             inner_pos_ = 0;
         }
         while (inner_pos_ < inner_rows_.size()) {
+            CheckDeadline();   // a big cross product can take long inside ONE Next()
             Row combined = Combine(outer_row_, inner_rows_[inner_pos_++], outer_is_first_);
             if (!condition_ || IsTrue(*condition_, combined)) {
                 *row = std::move(combined);
@@ -242,6 +248,7 @@ bool IndexNestedLoopJoinExecutor::DoNext(Row* row) {
         if (key.is_null) continue;   // NULL = anything is never true
         ++lookups_;
         ctx_->tables->IndexScanEach(ctx_->txn, index_, {key}, {key}, [&](RID, const Row& inner) {
+            CheckDeadline();
             if (!inner_filter_ || IsTrue(*inner_filter_, inner)) matches_.push_back(inner);
             return true;
         });
@@ -276,6 +283,7 @@ void SortExecutor::DoOpen() {
     std::vector<std::pair<std::vector<Value>, std::size_t>> decorated;
     decorated.reserve(rows_.size());
     for (std::size_t i = 0; i < rows_.size(); ++i) {
+        CheckDeadline();
         std::vector<Value> k;
         for (const SortKey& key : keys_) k.push_back(Evaluate(*key.expr, rows_[i]));
         decorated.emplace_back(std::move(k), i);

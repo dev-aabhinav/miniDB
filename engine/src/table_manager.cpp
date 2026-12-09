@@ -16,6 +16,12 @@ std::int64_t HashKey(const std::string& bytes) {
     return static_cast<std::int64_t>(h);
 }
 
+// Checked after the table lock is held: DropTable sets the flag while
+// holding X on the table, so from then on nobody can get past this.
+void RequireNotDropped(const TableInfo* table) {
+    if (table->dropped.load()) throw std::invalid_argument("table '" + table->name + "' was dropped");
+}
+
 ResourceId RowLock(const TableInfo* table, RID rid) {
     return ResourceId::Row(table->heap->FirstPageId(), rid.Pack());
 }
@@ -34,6 +40,7 @@ std::string DescribeKey(const IndexInfo* index, const Row& row) {
 
 bool TableManager::LockForRead(Transaction* txn, TableInfo* table) {
     if (txn->isolation == IsolationLevel::kReadUncommitted) {
+        RequireNotDropped(table);
         return false;   // no locks: may see uncommitted rows
     }
     // Remember whether this statement is what gives us the S lock: if the
@@ -41,6 +48,7 @@ bool TableManager::LockForRead(Transaction* txn, TableInfo* table) {
     auto before = txn->locks.find(table->LockId());
     bool held_before = before != txn->locks.end();
     locks_->Lock(txn, table->LockId(), LockMode::kShared);
+    RequireNotDropped(table);
     return txn->isolation == IsolationLevel::kReadCommitted && !held_before;
 }
 
@@ -76,6 +84,7 @@ RID TableManager::Insert(Transaction* txn, TableInfo* table, const Row& row) {
         throw std::invalid_argument(error);
     }
     locks_->Lock(txn, table->LockId(), LockMode::kIntentionExclusive);
+    RequireNotDropped(table);
     // The index list is read AFTER the table lock: CreateIndex publishes a new
     // index while holding X on the table, so we see it (see catalog.h).
     std::vector<IndexInfo*> indexes = catalog_->IndexesOf(table);
@@ -116,6 +125,7 @@ std::optional<Row> TableManager::Delete(Transaction* txn, TableInfo* table, RID 
 std::optional<Row> TableManager::DeleteIf(Transaction* txn, TableInfo* table, RID rid,
                                           const std::function<bool(const Row&)>& still_matches) {
     locks_->Lock(txn, table->LockId(), LockMode::kIntentionExclusive);
+    RequireNotDropped(table);
     locks_->Lock(txn, RowLock(table, rid), LockMode::kExclusive);
 
     std::optional<std::string> bytes = table->heap->Get(rid);

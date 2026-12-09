@@ -209,6 +209,24 @@ TEST(IndexKeyCodecTest, PrefixBoundsBracketExactlyTheMatchingKeys) {
 }
 
 
+TEST(IndexKeyCodecTest, DecodeIsTheInverseOfEncode) {
+    Schema s({Column::Varchar("city", 8), Column::Integer("age"), Column::Integer("id")});
+    IndexKeyCodec plain(s, {0, 1}, false);
+    IndexKeyCodec unique(s, {2}, true);
+    Row r = {Value::Varchar("pune"), Value::Integer(-7), Value::Integer(42)};
+    IndexKeyCodec::Decoded d = plain.Decode(plain.Encode(r, RID{12, 3}));
+    EXPECT_EQ(d.values, (std::vector<Value>{Value::Varchar("pune"), Value::Integer(-7)}));
+    ASSERT_TRUE(d.rid.has_value());
+    EXPECT_EQ(*d.rid, (RID{12, 3}));
+    Row n = {Value::Varchar(""), Value::Null(), Value::Integer(1)};
+    d = plain.Decode(plain.Encode(n, RID{0, 1}));
+    EXPECT_EQ(d.values, (std::vector<Value>{Value::Varchar(""), Value::Null()}));
+    d = unique.Decode(unique.Encode(r, RID{5, 5}));
+    EXPECT_EQ(d.values, (std::vector<Value>{Value::Integer(42)}));
+    EXPECT_FALSE(d.rid.has_value());   // UNIQUE: zero suffix
+}
+
+
 TEST(IndexKeyCodecTest, InvalidIndexesAreRejected) {
     Schema s({Column::Varchar("a", 200), Column::Varchar("b", 200), Column::Integer("c")});
     EXPECT_NO_THROW(IndexKeyCodec(s, {0}, false));          // 1 + 200 + 8 = 209

@@ -105,4 +105,29 @@ std::string IndexKeyCodec::UpperBound(const std::vector<Value>& values) const {
     return key;
 }
 
+IndexKeyCodec::Decoded IndexKeyCodec::Decode(std::string_view key) const {
+    Decoded out;
+    std::size_t pos = 0;
+    for (const Column& c : columns_) {
+        bool present = key.at(pos) != '\0';
+        ++pos;
+        std::size_t width = PayloadSize(c);
+        if (!present) {
+            out.values.push_back(Value::Null());
+        } else if (c.type == TypeId::kInteger) {
+            out.values.push_back(Value::Integer(DecodeInt64Key(key.data() + pos)));
+        } else {
+            std::string_view s = key.substr(pos, width);
+            std::size_t end = s.find('\0');   // padding starts at the first NUL (strings contain none)
+            out.values.push_back(Value::Varchar(std::string(s.substr(0, end))));
+        }
+        pos += width;
+    }
+    std::string_view suffix = key.substr(pos, kSuffixSize);
+    if (suffix.find_first_not_of('\0') != std::string_view::npos) {
+        out.rid = RID::Unpack(DecodeInt64Key(suffix.data()));
+    }
+    return out;
+}
+
 }  // namespace minidb

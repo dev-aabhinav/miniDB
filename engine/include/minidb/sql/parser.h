@@ -6,7 +6,7 @@
 // returns its piece of the AST. The grammar, informally:
 //
 //   statement   := [EXPLAIN [ANALYZE]] body [';'] END
-//   body        := create_table | create_index | insert | select | update | delete
+//   body        := create_table | create_index | DROP TABLE name | insert | select | update | delete
 //                | BEGIN [TRANSACTION] [ISOLATION LEVEL level] | COMMIT | ROLLBACK
 //                | ANALYZE [table]
 //   create_table:= CREATE TABLE name '(' column_def {',' column_def} ')'

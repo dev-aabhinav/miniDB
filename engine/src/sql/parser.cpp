@@ -15,7 +15,7 @@ const std::set<std::string>& Reserved() {
         "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "create", "table",
         "index", "unique", "on", "and", "or", "not", "null", "is", "between", "order", "by", "asc", "desc",
         "limit", "join", "inner", "as", "explain", "analyze", "begin", "commit", "rollback", "count",
-        "integer", "int", "varchar", "transaction", "isolation", "level"};
+        "integer", "int", "varchar", "transaction", "isolation", "level", "drop"};
     return words;
 }
 
@@ -116,6 +116,10 @@ private:
             Expect("table");
             return ParseCreateTable();
         }
+        if (Accept("drop")) {
+            Expect("table");
+            return DropTableStmt{ExpectName("a table name")};
+        }
         if (Accept("insert")) return ParseInsert();
         if (Accept("select")) return ParseSelect();
         if (Accept("update")) return ParseUpdate();
@@ -137,7 +141,7 @@ private:
             return a;
         }
         (void)tok;
-        Fail("a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, BEGIN, COMMIT, ROLLBACK, ANALYZE, EXPLAIN)");
+        Fail("a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT, ROLLBACK, ANALYZE, EXPLAIN)");
     }
 
     IsolationLevel ParseIsolationLevel() {
