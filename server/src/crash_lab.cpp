@@ -38,10 +38,14 @@ Child Spawn(const std::string& path, const std::string& mode, const std::string&
     // async-signal-safe functions (no allocation).
     std::vector<char*> argv = {const_cast<char*>(path.c_str()), const_cast<char*>(mode.c_str()),
                                const_cast<char*>(prefix.c_str()), nullptr};
+    pid_t parent = ::getpid();
     pid_t pid = ::fork();
     if (pid < 0) throw std::runtime_error(std::string("fork: ") + std::strerror(errno));
     if (pid == 0) {
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);   // die with the server
+        // If the server died between fork and prctl, the signal will never
+        // come: the child now belongs to another process. Give up.
+        if (::getppid() != parent) ::_exit(126);
         ::dup2(p[1], STDOUT_FILENO);
         ::dup2(p[1], STDERR_FILENO);
         ::close(p[0]);
