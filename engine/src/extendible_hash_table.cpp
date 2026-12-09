@@ -1,6 +1,8 @@
 #include "minidb/extendible_hash_table.h"
 
 #include <algorithm>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_set>
 
 #include "minidb/page_guard.h"
@@ -49,7 +51,7 @@ ExtendibleHashTable::ExtendibleHashTable(BufferPoolManager* bpm, page_id_t meta_
 
 
 void ExtendibleHashTable::SaveMeta() {
-    PageGuard meta = FetchPageGuard(bpm_, meta_page_id_);
+    PageGuard meta = FetchPageWrite(bpm_, meta_page_id_);
     HashMetaPage* m = meta.As<HashMetaPage>();
 
     m->global_depth = global_depth_;
@@ -68,13 +70,19 @@ std::int64_t ExtendibleHashTable::DirIndex(KeyType key) const {
 
 
 page_id_t ExtendibleHashTable::BucketAt(std::int64_t index) const {
-    PageGuard dir = FetchPageGuard(bpm_, dir_pages_[index / kDirEntriesPerPage]);
+    std::shared_lock<std::shared_mutex> lock(dir_latch_);
+    return BucketAtLocked(index);
+}
+
+
+page_id_t ExtendibleHashTable::BucketAtLocked(std::int64_t index) const {
+    PageGuard dir = FetchPageRead(bpm_, dir_pages_[index / kDirEntriesPerPage]);
     return dir.As<HashDirectoryPage>()->buckets[index % kDirEntriesPerPage];
 }
 
 
 void ExtendibleHashTable::SetBucketAt(std::int64_t index, page_id_t bucket) {
-    PageGuard dir = FetchPageGuard(bpm_, dir_pages_[index / kDirEntriesPerPage]);
+    PageGuard dir = FetchPageWrite(bpm_, dir_pages_[index / kDirEntriesPerPage]);
     dir.As<HashDirectoryPage>()->buckets[index % kDirEntriesPerPage] = bucket;
     dir.MarkDirty();
 }
@@ -85,7 +93,8 @@ void ExtendibleHashTable::SetBucketAt(std::int64_t index, page_id_t bucket) {
 // ---------------------------------------------------------------
 
 std::optional<ValueType> ExtendibleHashTable::Find(KeyType key) const {
-    PageGuard bucket = FetchPageGuard(bpm_, BucketAt(DirIndex(key)));
+    std::shared_lock<std::shared_mutex> dir(dir_latch_);   // directory shape cannot change
+    PageGuard bucket = FetchPageRead(bpm_, BucketAtLocked(DirIndex(key)));
     const HashBucketPage* b = bucket.As<HashBucketPage>();
 
     int i = b->IndexOf(key);
@@ -98,7 +107,8 @@ std::optional<ValueType> ExtendibleHashTable::Find(KeyType key) const {
 
 
 bool ExtendibleHashTable::Remove(KeyType key) {
-    PageGuard bucket = FetchPageGuard(bpm_, BucketAt(DirIndex(key)));
+    std::shared_lock<std::shared_mutex> dir(dir_latch_);
+    PageGuard bucket = FetchPageWrite(bpm_, BucketAtLocked(DirIndex(key)));
     HashBucketPage* b = bucket.As<HashBucketPage>();
 
     int i = b->IndexOf(key);
@@ -126,25 +136,39 @@ bool ExtendibleHashTable::Insert(KeyType key, ValueType value) {
     // looks at one more hash bit, so the loop always ends (or throws at
     // kMaxGlobalDepth).
     while (true) {
+        {
+            // Common case: shared directory latch, write latch on one bucket.
+            std::shared_lock<std::shared_mutex> dir(dir_latch_);
+            PageGuard bucket = FetchPageWrite(bpm_, BucketAtLocked(DirIndex(key)));
+            HashBucketPage* b = bucket.As<HashBucketPage>();
+
+            if (b->IndexOf(key) >= 0) {
+                return false;  // unique keys
+            }
+
+            if (b->size < bucket_max_size_) {
+                b->keys[b->size] = key;
+                b->values[b->size] = value;
+                ++b->size;
+
+                bucket.MarkDirty();
+                return true;
+            }
+        }   // bucket full: release both latches before taking the exclusive one
+
+        // Rare case: split, with the directory latched exclusively. Recompute
+        // everything: while we held no latch, another thread may have split
+        // this very bucket (then it may no longer be full: just retry).
+        std::unique_lock<std::shared_mutex> dir(dir_latch_);
         std::int64_t index = DirIndex(key);
-        PageGuard bucket = FetchPageGuard(bpm_, BucketAt(index));
-        HashBucketPage* b = bucket.As<HashBucketPage>();
-
-        if (b->IndexOf(key) >= 0) {
-            return false;  // unique keys
+        bool still_full;
+        {
+            PageGuard bucket = FetchPageRead(bpm_, BucketAtLocked(index));
+            still_full = bucket.As<HashBucketPage>()->size >= bucket_max_size_;
         }
-
-        if (b->size < bucket_max_size_) {
-            b->keys[b->size] = key;
-            b->values[b->size] = value;
-            ++b->size;
-
-            bucket.MarkDirty();
-            return true;
+        if (still_full) {
+            SplitBucket(index);   // then retry: the key may now fit
         }
-
-        bucket.Release();
-        SplitBucket(index);   // then retry: the key may now fit
     }
 }
 
@@ -154,11 +178,11 @@ void ExtendibleHashTable::DoubleDirectory() {
         throw HashTableFullError("extendible hash: directory at maximum depth");
     }
 
-    std::int64_t old_size = DirectorySize();
+    std::int64_t old_size = DirectorySizeLocked();
 
     if (old_size < kDirEntriesPerPage) {
         // Still fits in directory page 0: copy [0, old) to [old, 2 * old).
-        PageGuard dir = FetchPageGuard(bpm_, dir_pages_[0]);
+        PageGuard dir = FetchPageWrite(bpm_, dir_pages_[0]);
         page_id_t* entries = dir.As<HashDirectoryPage>()->buckets;
 
         std::copy(entries, entries + old_size, entries + old_size);
@@ -169,8 +193,8 @@ void ExtendibleHashTable::DoubleDirectory() {
 
         for (std::size_t k = 0; k < old_pages; ++k) {
             page_id_t new_pid;
-            PageGuard copy = NewPageGuard(bpm_, &new_pid);
-            PageGuard source = FetchPageGuard(bpm_, dir_pages_[k]);
+            PageGuard copy = NewPageWrite(bpm_, &new_pid);
+            PageGuard source = FetchPageRead(bpm_, dir_pages_[k]);
 
             std::copy(source.Data(), source.Data() + kPageSize, copy.Data());
             copy.MarkDirty();
@@ -188,8 +212,8 @@ void ExtendibleHashTable::DoubleDirectory() {
 
 
 void ExtendibleHashTable::SplitBucket(std::int64_t index) {
-    page_id_t old_pid = BucketAt(index);
-    PageGuard old_guard = FetchPageGuard(bpm_, old_pid);
+    page_id_t old_pid = BucketAtLocked(index);
+    PageGuard old_guard = FetchPageWrite(bpm_, old_pid);
     HashBucketPage* old_bucket = old_guard.As<HashBucketPage>();
 
     int d = old_bucket->local_depth;
@@ -200,7 +224,7 @@ void ExtendibleHashTable::SplitBucket(std::int64_t index) {
     }
 
     page_id_t new_pid;
-    PageGuard new_guard = NewPageGuard(bpm_, &new_pid);
+    PageGuard new_guard = NewPageWrite(bpm_, &new_pid);
     HashBucketPage* new_bucket = new_guard.As<HashBucketPage>();
 
     new_bucket->Init(d + 1);
@@ -236,7 +260,7 @@ void ExtendibleHashTable::SplitBucket(std::int64_t index) {
     std::int64_t low_bits = index & ((std::int64_t{1} << d) - 1);
     std::int64_t step = std::int64_t{1} << d;
 
-    for (std::int64_t i = low_bits; i < DirectorySize(); i += step) {
+    for (std::int64_t i = low_bits; i < DirectorySizeLocked(); i += step) {
         if ((i >> d) & 1) {
             SetBucketAt(i, new_pid);
         }
@@ -251,22 +275,23 @@ void ExtendibleHashTable::SplitBucket(std::int64_t index) {
 // ---------------------------------------------------------------
 
 HashTableStats ExtendibleHashTable::Stats() const {
+    std::shared_lock<std::shared_mutex> dir(dir_latch_);
     HashTableStats stats;
     stats.global_depth = global_depth_;
-    stats.directory_size = DirectorySize();
+    stats.directory_size = DirectorySizeLocked();
     stats.directory_pages = static_cast<std::int64_t>(dir_pages_.size());
     stats.buckets_by_local_depth.assign(global_depth_ + 1, 0);
 
     std::unordered_set<page_id_t> seen;
 
-    for (std::int64_t i = 0; i < DirectorySize(); ++i) {
-        page_id_t pid = BucketAt(i);
+    for (std::int64_t i = 0; i < DirectorySizeLocked(); ++i) {
+        page_id_t pid = BucketAtLocked(i);
 
         if (!seen.insert(pid).second) {
             continue;
         }
 
-        PageGuard bucket = FetchPageGuard(bpm_, pid);
+        PageGuard bucket = FetchPageRead(bpm_, pid);
         const HashBucketPage* b = bucket.As<HashBucketPage>();
 
         ++stats.num_buckets;
