@@ -1,0 +1,30 @@
+{
+  "name": "minidb-dashboard",
+  "private": true,
+  "version": "0.8.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "d3-hierarchy": "3.1.2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "recharts": "3.11.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/d3-hierarchy": "3.1.7",
+    "@types/node": "22.20.7",
+    "@types/react": "18.3.18",
+    "@types/react-dom": "18.3.5",
+    "@vitejs/plugin-react": "5.1.2",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "4.0.16"
+  }
+}
