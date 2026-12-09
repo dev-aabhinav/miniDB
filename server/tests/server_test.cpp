@@ -13,6 +13,7 @@
 
 #include "crash_workload.h"
 #include "minidb/database.h"
+#include "minidb/sql/session.h"
 #include "minidb_server/api.h"
 #include "minidb_server/crash_lab.h"
 #include "minidb_server/json.h"
@@ -109,6 +110,29 @@ TEST(JsonWriterTest, ProducesValidEscapedJson) {
     w.EndObject();
     EXPECT_EQ(w.Str(), "{\"s\":\"a\\\"b\\\\c\\nd\\u0001\",\"bad\":\"x\xEF\xBF\xBDy\",\"ok\":\"\xc3\xa9\","
                        "\"n\":-5,\"big\":\"9007199254740993\",\"arr\":[null,true,\"v\"]}");
+}
+
+
+// The first start seeds for a while; a crash in the middle must not leave
+// half the data for good. A second call redoes an incomplete seed and
+// leaves a complete one alone.
+TEST(SeedTest, AnInterruptedSeedIsRedone) {
+    std::string prefix = "seed_test_" + std::to_string(::getpid());
+    crashtest::RemoveDatabaseFiles(prefix);
+    {
+        Database db(prefix);
+        sql::Session s(&db);
+        // What a crash after the first CREATE and a few rows leaves behind.
+        ASSERT_TRUE(s.Execute("CREATE TABLE users (id INTEGER NOT NULL, name VARCHAR(20) NOT NULL, "
+                              "city VARCHAR(12), age INTEGER)").ok);
+        ASSERT_TRUE(s.Execute("INSERT INTO users VALUES (1, 'half', NULL, NULL)").ok);
+        EXPECT_TRUE(SeedSharedData(&db, 50, 100));
+        EXPECT_EQ(s.Execute("SELECT COUNT(*) FROM users").rows[0][0].integer, 50);
+        EXPECT_EQ(s.Execute("SELECT COUNT(*) FROM orders").rows[0][0].integer, 100);
+        EXPECT_FALSE(SeedSharedData(&db, 50, 100));   // complete: left alone
+        EXPECT_EQ(s.Execute("SELECT COUNT(*) FROM users").rows[0][0].integer, 50);
+    }
+    crashtest::RemoveDatabaseFiles(prefix);
 }
 
 

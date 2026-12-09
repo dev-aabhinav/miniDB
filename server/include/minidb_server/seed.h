@@ -8,7 +8,8 @@
 //
 // Generated deterministically (fixed seed), so every deployment has the
 // same data and documented example queries give the same answers.
-// Created only if `users` does not exist yet (the data survives restarts).
+// Created only if not complete yet (the data survives restarts); a seed
+// interrupted by a crash is dropped and redone.
 
 #include "minidb/database.h"
 

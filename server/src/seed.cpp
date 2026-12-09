@@ -51,8 +51,14 @@ std::string Name(std::mt19937_64& r) {
 
 
 bool SeedSharedData(Database* db, int users, int orders) {
-    if (db->Catalog()->GetTable("users") != nullptr) return false;
+    // The index created last marks a complete seed. If the server died while
+    // seeding (the first start can take a while), some tables exist but not
+    // that index: start over, or the partial data would stay forever.
+    if (db->Catalog()->GetIndex("products_id") != nullptr) return false;
     sql::Session s(db);
+    for (const char* t : {"users", "orders", "products"}) {
+        if (db->Catalog()->GetTable(t) != nullptr) Must(s, std::string("DROP TABLE ") + t);
+    }
     Must(s, "CREATE TABLE users (id INTEGER NOT NULL, name VARCHAR(20) NOT NULL, city VARCHAR(12), age INTEGER)");
     Must(s, "CREATE TABLE orders (id INTEGER NOT NULL, user_id INTEGER NOT NULL, amount INTEGER NOT NULL, "
             "status VARCHAR(10) NOT NULL)");
