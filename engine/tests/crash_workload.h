@@ -187,6 +187,35 @@ inline bool RunInChildAndCrash(const std::string& prefix, const DatabaseOptions&
 
 
 
+// For a failed check: what the contents DO look like. Which transaction
+// count (if any, near `done`) they match, sizes, the first differing key,
+// and what recovery did.
+inline std::string DescribeMismatch(const std::map<std::int64_t, std::int64_t>& actual, std::uint64_t seed,
+                                    std::uint64_t done, std::int64_t key_base, const RecoveryStats& rs) {
+    std::string out;
+    std::uint64_t from = done >= 3 ? done - 3 : 0;
+    for (std::uint64_t n = from; n <= done + 3; ++n) {
+        if (actual == ExpectedAfter(seed, n, key_base)) out += "; matches " + std::to_string(n);
+    }
+    auto expected = ExpectedAfter(seed, done, key_base);
+    out += "; keys actual " + std::to_string(actual.size()) + " expected(done) " + std::to_string(expected.size());
+    auto a = actual.begin();
+    auto e = expected.begin();
+    while (a != actual.end() && e != expected.end() && *a == *e) { ++a; ++e; }
+    if (a != actual.end() || e != expected.end()) {
+        out += "; first difference: actual " +
+               (a == actual.end() ? std::string("end") : std::to_string(a->first) + "=" + std::to_string(a->second)) +
+               " expected " +
+               (e == expected.end() ? std::string("end") : std::to_string(e->first) + "=" + std::to_string(e->second));
+    }
+    out += "; plan of txn " + std::to_string(done) + ": " + (PlanTxn(seed, done).abort ? "abort" : "commit") +
+           ", " + std::to_string(PlanTxn(seed, done).ops.size()) + " ops";
+    out += "; recovery: losers " + std::to_string(rs.losers) + ", undo logical " + std::to_string(rs.undo_logical) +
+           ", physical " + std::to_string(rs.undo_physical) + ", torn tail " + (rs.torn_tail ? "yes" : "no");
+    return out;
+}
+
+
 // ---------------------------------------------------------------
 // The randomized kill loop (used by the unit test and tools/crash_test)
 // ---------------------------------------------------------------
@@ -398,7 +427,10 @@ inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOp
                 } else {
                     result.error = "iteration " + std::to_string(it) + ", thread " + std::to_string(t) +
                                    ": contents match neither " + std::to_string(done[t]) + " nor " +
-                                   std::to_string(done[t] + 1) + " finished transactions";
+                                   std::to_string(done[t] + 1) + " finished transactions" +
+                                   DescribeMismatch(actual, seed_t, done[t], KeyBase(t), rs);
+                    // Keep the crashed files (not the recovered copy) for a post-mortem.
+                    CopyDatabaseFiles(prefix, prefix + "_failed");
                 }
             }
             if (!result.error.empty()) {
