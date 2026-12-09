@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M7 (HTTP API, visitors, live event stream, crash lab). Sections marked *planned* describe
+> **Version:** M8 (web dashboard, load test, tree search path). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -18,7 +18,7 @@ must not tear the same page out of each other's hands (latches and locks). Visit
 
 ```mermaid
 flowchart TD
-    WEB["Web dashboard (React) - planned M8"] -->|HTTP JSON + SSE| API
+    WEB["Web dashboard (React, TypeScript, Vite) - BUILT"] -->|HTTP JSON + SSE| API
     API["API server (cpp-httplib): visitors, SSE, crash lab - BUILT"] --> SQL
     API -.->|"fork + exec, SIGKILL"| LAB["Crash-lab worker process (own database) - BUILT"]
     SQL["SQL: lexer, parser, binder, cost-based planner, executors, sessions - BUILT"] --> CAT
@@ -83,6 +83,9 @@ enforceable in one place.
 | API | `server/src/api.cpp` | cpp-httplib routes ([API.md](API.md)): query, tables, tree, buffer pool, WAL, metrics, SSE, crash lab; CORS and limits (ADR 0034). |
 | Crash lab | `server/src/crash_lab.cpp`, `crashlab_worker.cpp` | Runs, SIGKILLs and recovers a separate worker process, then verifies its data (ADR 0033). |
 | Seed data | `server/src/seed.cpp` | The shared tables `users`, `orders`, `products` with their indexes (deterministic). |
+| Load test | `server/src/load_test.cpp` | A bounded workload in the server's engine: ops/s, p50 / p99 per 250 ms window (ADR 0035). |
+| Search path | `b_plus_tree.*` (`SearchPath`) | The pages a lookup visits, for the tree view's animation. |
+| Dashboard | `web/src/` | React app: console, tree, buffer pool & log, crash lab, performance; one SSE store (ADR 0036). |
 
 ## 4. Data flow: life of an index operation
 
@@ -362,6 +365,20 @@ sequenceDiagram
     B->>L: GET /api/crashlab (poll) or watch crash_lab events
 ```
 
+### 4.6f The dashboard's data flow (M8)
+
+```mermaid
+flowchart LR
+    SSE["GET /api/events (one per page)"] --> STORE["live store: counters, 60 s history, last 300 events"]
+    STORE --> HDR["header rates"]
+    STORE --> FEED["event feed"]
+    STORE -->|"split / merge on a shown page"| TREE["tree tab: refetch /api/tree"]
+    STORE -->|"evict events"| POOL["pool tab: flash frames"]
+    POLL["polling while the tab is shown"] --> POOL
+    POLL --> CRASH["crash lab / load test progress"]
+    CONSOLE["console"] -->|"POST /api/query (token)"| API["API"]
+```
+
 ### 4.7 Life of a transaction with locks
 
 ```mermaid
@@ -551,6 +568,9 @@ cmake -B build -G Ninja && cmake --build build && ctest --test-dir build
 cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON -DMINIDB_BUILD_BENCH=OFF
 cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_TSAN=ON -DMINIDB_BUILD_BENCH=OFF
 ```
+
+The dashboard: `cd web && npm ci && npm test && npm run build && npm run e2e` (the end-to-end tests start a
+fresh `minidb_server` from `../build`).
 
 The server is built by default (`-DMINIDB_BUILD_SERVER=OFF` to skip it; CMake fetches cpp-httplib).
 Its tests (`server_tests`) start a real server on a free local port and run real crash-lab runs.

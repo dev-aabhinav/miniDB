@@ -3,7 +3,7 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M7 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> **Status: M8 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
 > extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
 > crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
 > strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
@@ -14,7 +14,8 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 > ANALYZE. M7 added an HTTP API: visitors get their own scratch tables next to shared read-only data,
 > a live stream of engine events (splits, evictions, log flushes, commits, deadlocks), views of the B+ tree,
 > buffer pool and log, and a crash lab that SIGKILLs a worker process mid-transaction and verifies the
-> recovery. The dashboard and deployment are in progress.
+> recovery. M8 added the web dashboard: a query console, the B+ tree drawn live with an animated search,
+> the buffer pool and log, the crash lab, and a load test with latency percentiles. Deployment is next.
 > Live demo: not deployed yet.
 
 ## Features
@@ -37,7 +38,7 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | HTTP API ([docs/API.md](docs/API.md)): per-visitor sessions and scratch tables, rate and size limits | done |
 | Live event stream (Server-Sent Events), tree / buffer pool / log views, metrics | done |
 | Crash lab: SIGKILL a worker process mid-transaction, recover, verify | done |
-| Web dashboard (query console, tree view, buffer pool, crash test, performance) | planned (M8) |
+| Web dashboard: query console, live B+ tree with search animation, buffer pool & log, crash lab, load test ([web/](web/README.md)) | done |
 
 ## Quick start (local)
 
@@ -87,6 +88,12 @@ curl -s -N localhost:8080/api/events                             # live events, 
 
 Note: the first start takes about 6 s and writes a 1.59 GB write-ahead log next to an 11 MB data file,
 because the log is not truncated yet ([measured](bench/results/server_startup_2026-12-09.md)).
+
+Dashboard (with the server above running):
+
+```bash
+cd web && npm ci && npm run dev     # http://localhost:5173
+```
 
 Docker: not available yet (M10).
 
@@ -161,7 +168,7 @@ original engine (before the page-LSN layout change) are kept in `bench/results/`
 engine/   storage engine library (include/minidb, src), unit tests, tools
 bench/    benchmark programs and saved results (bench/results/)
 server/   HTTP API server, visitors, crash-lab worker (M7)
-web/      React dashboard (M8)
+web/      React dashboard (M8): src/, unit tests, e2e/ end-to-end tests
 deploy/   Dockerfile, supervisor, hosting config (M10)
 docs/     ARCHITECTURE.md, API.md, ADRs, and (later) BENCHMARKS, DEPLOYMENT, RUNBOOK, SYSTEM_DESIGN
 ```

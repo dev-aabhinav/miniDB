@@ -27,3 +27,9 @@ transitions. The server sends a bounded snapshot (top levels plus the nodes arou
 I let D3 do the maths of laying out the tree and let React draw the SVG, so only one library touches
 the DOM. Because a real tree is too big to draw, the server sends a bounded window around the
 node that changed.
+
+## Outcome (M8)
+`d3-hierarchy` computes positions, React draws SVG. The server sends a breadth-first snapshot capped at
+`max_nodes` (not "the nodes around a change"): simpler, and enough with zoom and scrolling to the focused page.
+Animation is the search path (`GET /api/tree/path`), stepped at a chosen speed, plus outlines on pages a split or
+merge just changed; nodes do not glide to new positions after a split (the tree is redrawn).

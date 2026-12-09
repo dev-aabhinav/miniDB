@@ -36,5 +36,7 @@
 | [0032](0032-visitor-sessions-and-namespaces.md) | Visitors: shared read-only tables plus a private scratch namespace | Accepted |
 | [0033](0033-crash-lab-worker-process.md) | The crash lab kills a separate worker process, not the server | Accepted |
 | [0034](0034-api-conventions.md) | API conventions: SQL errors are results, batched events, small limits | Accepted |
+| [0035](0035-load-test-in-the-server.md) | The load test runs inside the server, bounded | Accepted |
+| [0036](0036-dashboard-data-flow.md) | Dashboard data flow: one event stream, polled snapshots, a token per tab | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.

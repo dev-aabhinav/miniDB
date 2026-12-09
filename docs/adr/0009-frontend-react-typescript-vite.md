@@ -27,3 +27,7 @@ React 18 with TypeScript, built with Vite, output as static files.
 It is a client-only dashboard, so I used React with TypeScript on Vite and skipped the server-side
 features of Next.js. Types shared with the API shapes catch contract mismatches at compile time,
 and the build is just static files.
+
+## Outcome (M8)
+Built in `web/` with React 18.3, TypeScript 5.9 and Vite 7. Tabs load lazily: 157 KB of JavaScript at first
+load (52 KB gzipped). Unit tests with Vitest, end-to-end tests with Playwright against a real server, in CI.

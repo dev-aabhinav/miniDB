@@ -25,3 +25,9 @@ Recharts (React components over D3 scales).
 ## How I would explain this in an interview
 Recharts lets me write charts as React components fed by state, which fits the rest of the app.
 I keep only a sliding window of points so SVG rendering stays cheap at several updates a second.
+
+## Outcome (M8)
+Recharts 3.11 (2.x is no longer maintained upstream; 3.x supports React 18). Charts: load-test throughput and
+latency (separate charts, one axis each), pool hit rate, LRU vs LRU-2 from saved results. Colours are the first
+three slots of a palette validated for colour-blind separation in both themes; every chart has a legend or a
+single series, and the load test has a table view.
