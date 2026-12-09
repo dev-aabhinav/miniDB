@@ -4,6 +4,8 @@
 #   release  - optimised build, the configuration benchmarks and deploys use
 #   asan     - AddressSanitizer + UndefinedBehaviorSanitizer (memory bugs, UB)
 #   tsan     - ThreadSanitizer (data races; becomes essential from M3)
+#   web      - the dashboard (M8): type-check, unit tests, production build,
+#              and end-to-end tests in Chromium against a real minidb_server
 #
 # Deploy jobs are added in M10, gated on these jobs passing.
 name: ci
@@ -56,3 +58,40 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: ctest --test-dir build --output-on-failure -j 4
+
+  web:
+    name: web dashboard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build the server (Release, no tests or benchmarks)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMINIDB_BUILD_TESTS=OFF -DMINIDB_BUILD_BENCH=OFF -DCMAKE_CXX_FLAGS=-Werror
+          cmake --build build --target minidb_server minidb_crashlab
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Type-check, unit tests, build
+        working-directory: web
+        run: |
+          npx tsc --noEmit
+          npm test
+          npx vite build
+
+      - name: End-to-end tests
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test --trace off
