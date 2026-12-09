@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -10,7 +11,10 @@ namespace minidb {
 // Lowest layer of the engine: reads and writes whole 4KB pages
 // to a single data file. It does no caching; that is the buffer pool's job.
 //
-// Not thread-safe (except that pread/pwrite themselves are safe).
+// Thread-safety (M3): the buffer pool calls it only while holding its own
+// mutex, so calls never overlap in practice. The counters are atomics anyway,
+// because monitoring code (benchmarks, later the dashboard) reads them from
+// other threads. pread/pwrite themselves are safe to call concurrently.
 class DiskManager {
 public:
     // Opens the file, creating it if it does not exist.
@@ -47,11 +51,11 @@ public:
     bool DropOsCache();
 
 
-    page_id_t NumPages() const { return num_pages_; }
+    page_id_t NumPages() const { return num_pages_.load(); }
 
     // I/O counters, used later by benchmarks to prove "cold" runs hit disk.
-    std::uint64_t NumReads() const { return num_reads_; }
-    std::uint64_t NumWrites() const { return num_writes_; }
+    std::uint64_t NumReads() const { return num_reads_.load(); }
+    std::uint64_t NumWrites() const { return num_writes_.load(); }
 
 private:
     void CheckPageId(page_id_t page_id) const;
@@ -59,10 +63,10 @@ private:
     std::string file_path_;
     int fd_ = -1;
 
-    page_id_t num_pages_ = 0;
+    std::atomic<page_id_t> num_pages_{0};
 
-    std::uint64_t num_reads_ = 0;
-    std::uint64_t num_writes_ = 0;
+    std::atomic<std::uint64_t> num_reads_{0};
+    std::atomic<std::uint64_t> num_writes_{0};
 };
 
 }  // namespace minidb

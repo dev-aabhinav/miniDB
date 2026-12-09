@@ -102,6 +102,7 @@ frame_id_t BufferPoolManager::GetFreeFrame() {
 
 
 Page* BufferPoolManager::FetchPage(page_id_t page_id) {
+    std::lock_guard<std::mutex> lock(latch_);
     auto found = page_table_.find(page_id);
 
     // Hit: already in memory. One more user; not evictable while in use.
@@ -141,6 +142,7 @@ Page* BufferPoolManager::FetchPage(page_id_t page_id) {
 
 
 Page* BufferPoolManager::NewPage(page_id_t* page_id) {
+    std::lock_guard<std::mutex> lock(latch_);
     // Get the frame FIRST: if the pool is full we throw before allocating,
     // so no disk page id is wasted.
     frame_id_t f = GetFreeFrame();
@@ -162,6 +164,7 @@ Page* BufferPoolManager::NewPage(page_id_t* page_id) {
 
 
 bool BufferPoolManager::UnpinPage(page_id_t page_id, bool is_dirty) {
+    std::lock_guard<std::mutex> lock(latch_);
     auto found = page_table_.find(page_id);
 
     if (found == page_table_.end()) {
@@ -189,6 +192,7 @@ bool BufferPoolManager::UnpinPage(page_id_t page_id, bool is_dirty) {
 
 
 bool BufferPoolManager::FlushPage(page_id_t page_id) {
+    std::lock_guard<std::mutex> lock(latch_);
     auto found = page_table_.find(page_id);
 
     if (found == page_table_.end()) {
@@ -205,6 +209,7 @@ bool BufferPoolManager::FlushPage(page_id_t page_id) {
 
 
 void BufferPoolManager::FlushAllPages() {
+    std::lock_guard<std::mutex> lock(latch_);
     for (auto& [pid, f] : page_table_) {
         Page& page = pages_[f];
 
@@ -217,6 +222,7 @@ void BufferPoolManager::FlushAllPages() {
 
 
 bool BufferPoolManager::DeletePage(page_id_t page_id) {
+    std::lock_guard<std::mutex> lock(latch_);
     auto found = page_table_.find(page_id);
 
     if (found == page_table_.end()) {

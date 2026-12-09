@@ -2,7 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -16,8 +19,9 @@
 namespace minidb {
 
 // Thrown when a page must be brought into memory but every frame is pinned.
-// We fail fast instead of waiting: in a single-threaded engine nobody else
-// could ever unpin a frame, so waiting would hang forever.
+// We fail fast instead of waiting. (With several threads, waiting for an
+// unpin would be possible, but a thread that holds pins while waiting could
+// deadlock with another doing the same; failing fast keeps it simple.)
 class BufferPoolFullError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -38,7 +42,14 @@ enum class ReplacementPolicy {
 //   replacer_   : unpinned frames, ordered by the chosen policy (eviction candidates)
 //
 // Every FetchPage / NewPage must be matched by exactly one UnpinPage.
-// Not thread-safe.
+//
+// Thread-safe (M3): one mutex (latch_) protects the page table, free list,
+// replacer and every frame's metadata (page id, pin count, dirty flag). It is
+// held for the whole of FetchPage/NewPage, INCLUDING the disk read of a miss
+// and the write-back of a dirty victim. Simple and obviously correct; the
+// price is that every page access in every thread goes through this one
+// mutex, and a miss blocks everyone (see bench/results for how it scales).
+// The bytes of a page are protected by the page's own latch, not this mutex.
 class BufferPoolManager {
 public:
     // log_manager == nullptr: no write-ahead logging (the M1 behaviour, still
@@ -69,9 +80,12 @@ public:
     bool UnpinPage(page_id_t page_id, bool is_dirty);
 
     // Writes the page to disk (if in memory) and marks it clean.
+    // Precondition: no thread is modifying this page right now (it reads the
+    // bytes without the page latch). Database::Checkpoint guarantees that.
     bool FlushPage(page_id_t page_id);
 
-    // Writes every dirty page in memory to disk.
+    // Writes every dirty page in memory to disk. Same precondition, for all
+    // pages: call it only while no write operation is running.
     void FlushAllPages();
 
     // Drops the page from memory and frees its frame.
@@ -87,15 +101,22 @@ public:
 
     // Number of times writing a dirty page first had to force the log to
     // disk (the WAL rule in action). Shown on the dashboard later.
-    std::uint64_t WalForcedFlushes() const { return wal_forced_flushes_; }
+    std::uint64_t WalForcedFlushes() const { return wal_forced_flushes_.load(); }
+
+    // Write operations (index Insert/Remove, rollback steps) hold this in
+    // SHARED mode for their whole duration; Database::Checkpoint holds it in
+    // EXCLUSIVE mode. A sharp checkpoint flushes "everything so far", which is
+    // only meaningful if no operation is half-done while it runs.
+    std::shared_mutex& CheckpointLatch() { return checkpoint_latch_; }
 
     // Hit/miss counters, used later to measure buffer-pool hit rate.
-    std::uint64_t Hits() const { return hits_; }
-    std::uint64_t Misses() const { return misses_; }
+    std::uint64_t Hits() const { return hits_.load(); }
+    std::uint64_t Misses() const { return misses_.load(); }
 
 private:
     // Returns a frame to load a new page into: from the free list,
     // otherwise an evicted victim (written back first if dirty).
+    // Caller holds latch_.
     frame_id_t GetFreeFrame();
 
     // THE WAL RULE: the log must be durable up to the page's LSN before
@@ -105,6 +126,9 @@ private:
     DiskManager* disk_manager_;
     LogManager* log_manager_;
 
+    std::mutex latch_;           // protects everything below except the atomics
+    std::shared_mutex checkpoint_latch_;
+
     std::vector<char> memory_;   // pool_size * kPageSize bytes, one slab
     std::vector<Page> pages_;    // metadata, pages_[f] describes frame f
 
@@ -112,9 +136,10 @@ private:
     std::vector<frame_id_t> free_list_;
     std::unique_ptr<Replacer> replacer_;
 
-    std::uint64_t hits_ = 0;
-    std::uint64_t misses_ = 0;
-    std::uint64_t wal_forced_flushes_ = 0;
+    // Atomics: written under latch_, but read by monitoring code without it.
+    std::atomic<std::uint64_t> hits_{0};
+    std::atomic<std::uint64_t> misses_{0};
+    std::atomic<std::uint64_t> wal_forced_flushes_{0};
 };
 
 }  // namespace minidb

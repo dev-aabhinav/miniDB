@@ -42,7 +42,7 @@ DiskManager::DiskManager(const std::string& file_path)
         ThrowErrno("fstat " + file_path_);
     }
 
-    num_pages_ = static_cast<page_id_t>(st.st_size / static_cast<off_t>(kPageSize));
+    num_pages_.store(static_cast<page_id_t>(st.st_size / static_cast<off_t>(kPageSize)));
 }
 
 
@@ -54,7 +54,7 @@ DiskManager::~DiskManager() {
 
 
 void DiskManager::CheckPageId(page_id_t page_id) const {
-    if (page_id < 0 || page_id >= num_pages_) {
+    if (page_id < 0 || page_id >= num_pages_.load()) {
         throw std::out_of_range("invalid page id " + std::to_string(page_id));
     }
 }
@@ -116,7 +116,7 @@ void DiskManager::WritePage(page_id_t page_id, const char* data) {
 page_id_t DiskManager::AllocatePage() {
     // The file grows lazily: the first WritePage to this id extends it.
     // Freed pages are never reused (no free list yet).
-    return num_pages_++;
+    return num_pages_.fetch_add(1);   // atomic "return the old value, then add 1"
 }
 
 
@@ -124,8 +124,8 @@ void DiskManager::EnsurePage(page_id_t page_id) {
     if (page_id < 0) {
         throw std::out_of_range("invalid page id " + std::to_string(page_id));
     }
-    if (page_id >= num_pages_) {
-        num_pages_ = page_id + 1;
+    if (page_id >= num_pages_.load()) {
+        num_pages_.store(page_id + 1);   // recovery only: single-threaded
     }
 }
 
