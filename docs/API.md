@@ -6,7 +6,8 @@ any HTTP client works. Every example response below was captured from a real ser
 
 - Base URL: `http://<host>:8080` (default port; see [Running](#running-the-server)).
 - Responses are JSON (`application/json`) except `/api/events` (Server-Sent Events).
-- Integers beyond 2^53 are sent as strings, because JavaScript numbers lose precision above that.
+- INTEGER values in query results beyond ±2^53 are sent as strings, because JavaScript numbers lose
+  precision above that. (Counters are plain numbers: they stay far below 2^53.)
 - Errors always look like `{"error": "message"}` with a 4xx or 5xx status, **except SQL errors**,
   which are part of a normal `200` query result (`"ok": false`). See [Errors](#errors).
 
@@ -87,7 +88,7 @@ inconsistent between two nodes (fine for a display).
 
 ### `GET /api/bufferpool`
 Every frame as `[frame, page, pin_count, dirty, kind]` (kind: `empty`, `db header`, `leaf`,
-`internal`, `heap`, …), plus counters.
+`internal`, `heap`, `other`, or `busy` for a page being written at that instant), plus counters.
 ```json
 {"frames_total":1024,"hits":847273,"misses":3039,"evictions":4746,
  "frames":[[0,2045,0,false,"leaf"],[1,2053,0,false,"leaf"], …]}

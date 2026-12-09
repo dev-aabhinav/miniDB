@@ -13,7 +13,7 @@ an event stream that a browser can keep up with, and limits that keep the proces
   4xx/5xx mean the *request* failed (no token, too large, too many); the query itself ran or was refused.
 - **Plain-text query bodies.** `POST /api/query` takes the SQL as the body, so no JSON parser is needed
   on the server; responses are produced by a small `JsonWriter` (escaping, invalid UTF-8 replaced,
-  integers above 2^53 sent as strings).
+  SQL integer values beyond ±2^53 sent as strings).
 - **Events are batched per viewer**: every 250 ms one SSE message carries all new events (at most 200)
   plus all counters. Events live in a 4,096-entry ring buffer; a slow viewer is told how many it `missed`.
 - **Limits:** 16 KB bodies, 32 event streams, 48 server threads, per-visitor limits from ADR 0032.

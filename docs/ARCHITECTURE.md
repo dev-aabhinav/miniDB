@@ -78,7 +78,7 @@ enforceable in one place.
 | Event log | `events.*` | Ring buffer of the last 4,096 engine events (evict, page write, split, merge, log flush, checkpoint, commit, abort, lock wait, deadlock, query, crash lab) plus exact per-type counters. Layers publish; the API reads. |
 | Statement deadline | `sql/deadline.*` | A thread-local deadline set per statement; executors and DML loops call `CheckDeadline()` and stop with "statement timeout". |
 | Session policy | `sql/session.*` (`SessionPolicy`) | Per-visitor table namespace, shared tables read-only, table / row / result limits, timeout (ADR 0032). |
-| JSON writer | `server/src/json.cpp` | Builds responses: commas, escaping, invalid UTF-8 replaced, integers above 2^53 as strings. |
+| JSON writer | `server/src/json.cpp` | Builds responses: commas, escaping, invalid UTF-8 replaced, SQL integers beyond ±2^53 as strings. |
 | Visitors | `server/src/visitors.cpp` | Tokens, one SQL session each, rate limits, idle sweeper that drops their tables. |
 | API | `server/src/api.cpp` | cpp-httplib routes ([API.md](API.md)): query, tables, tree, buffer pool, WAL, metrics, SSE, crash lab; CORS and limits (ADR 0034). |
 | Crash lab | `server/src/crash_lab.cpp`, `crashlab_worker.cpp` | Runs, SIGKILLs and recovers a separate worker process, then verifies its data (ADR 0033). |
