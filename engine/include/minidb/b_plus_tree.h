@@ -5,6 +5,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "minidb/b_plus_tree_page.h"
@@ -32,6 +33,9 @@ struct TreeStats {
 //
 //   for (auto it = tree.Begin(lo); it.Valid() && it.Key() < hi; it.Next()) { ... }
 //
+// Key() decodes an 8-byte int64 key (trees used through the int64 API);
+// KeyBytes() returns the raw key of any tree.
+//
 // Concurrency: moving to the next leaf uses a TRY-latch. Writers that merge
 // or borrow may latch a leaf and then its LEFT sibling (right-to-left), so a
 // scan that waited for the right leaf while holding the left one could
@@ -45,13 +49,17 @@ public:
     // resume_from: the smallest key this iterator may still return (the scan's
     // lower bound); used to re-descend after a failed try-latch.
     BPlusTreeIterator(const BPlusTree* tree, BufferPoolManager* bpm, PageGuard leaf, int index,
-                      KeyType resume_from);
+                      std::string resume_from);
 
     // False once we have walked past the last key of the last leaf.
     bool Valid() const { return guard_.IsValid(); }
 
-    KeyType Key() const { return guard_.As<LeafNode>()->keys[index_]; }
-    ValueType Value() const { return guard_.As<LeafNode>()->values[index_]; }
+    KeyType Key() const { return DecodeInt64Key(guard_.As<LeafNode>()->KeyAt(index_)); }
+    std::string_view KeyBytes() const {
+        const LeafNode* leaf = guard_.As<LeafNode>();
+        return std::string_view(leaf->KeyAt(index_), static_cast<std::size_t>(leaf->KeySize()));
+    }
+    ValueType Value() const { return guard_.As<LeafNode>()->ValueAt(index_); }
 
     void Next();
 
@@ -64,11 +72,16 @@ private:
     BufferPoolManager* bpm_ = nullptr;
     PageGuard guard_;
     int index_ = 0;
-    KeyType resume_from_ = 0;
+    std::string resume_from_;   // key bytes
 };
 
 
-// Disk-backed B+ tree mapping int64 keys to int64 values (unique keys).
+// Disk-backed B+ tree mapping unique keys to int64 values.
+//
+// Keys (M5): byte strings of one fixed size per tree, compared with memcmp
+// (see b_plus_tree_page.h). A tree created with key_size 8 can be used with
+// the int64 API (Insert(5, ...)), which encodes keys with EncodeInt64Key;
+// secondary indexes use the byte API with keys from key_codec.h.
 //
 // The root page id and node size limits live in a header page, so the
 // tree can be reopened later from just the header page id.
@@ -100,35 +113,48 @@ private:
 class BPlusTree {
 public:
     // header_page_id == kInvalidPageId: create a new, empty tree with the
-    // given node size limits (defaults = what physically fits in a page).
-    // Otherwise: open an existing tree; its stored limits are used and the
-    // size arguments are ignored.
+    // given node size limits (0 = what physically fits in a page for this
+    // key size) and key size (1..kMaxKeySize bytes).
+    // Otherwise: open an existing tree; its stored limits and key size are
+    // used and the other arguments are ignored.
     // txn: the transaction that creates the tree (needed only when logging).
     explicit BPlusTree(BufferPoolManager* bpm,
                        page_id_t header_page_id = kInvalidPageId,
-                       int leaf_max_size = kLeafCapacity,
-                       int internal_max_size = kInternalCapacity,
-                       Transaction* txn = nullptr);
+                       int leaf_max_size = 0,
+                       int internal_max_size = 0,
+                       Transaction* txn = nullptr,
+                       int key_size = 8);
 
+
+    // ---- Byte-key API: `key` must be exactly KeySize() bytes. ----
 
     // Point lookup. nullopt if the key is not in the tree.
-    std::optional<ValueType> Find(KeyType key) const;
+    std::optional<ValueType> Find(std::string_view key) const;
 
     // Inserts key -> value. Returns false (and changes nothing) if the key
     // already exists. Splits full nodes on the way back up.
-    bool Insert(KeyType key, ValueType value, Transaction* txn = nullptr);
+    bool Insert(std::string_view key, ValueType value, Transaction* txn = nullptr);
 
     // Removes key. Returns false if it was not there. Underfull nodes borrow
     // from a sibling or merge with it; the tree shrinks when the root is
-    // left with a single child.
-    bool Remove(KeyType key, Transaction* txn = nullptr);
-
+    // left with a single child. If `removed_value` is given, it receives the
+    // value that was stored under the key.
+    bool Remove(std::string_view key, Transaction* txn = nullptr, ValueType* removed_value = nullptr);
 
     // Iterator at the first key >= lo (invalid if there is none).
-    BPlusTreeIterator Begin(KeyType lo) const;
+    BPlusTreeIterator Begin(std::string_view lo) const;
 
     // Iterator at the smallest key.
     BPlusTreeIterator Begin() const;
+
+
+    // ---- int64 API (trees with 8-byte keys): encodes and forwards. ----
+    std::optional<ValueType> Find(KeyType key) const { return Find(std::string_view(EncodeInt64Key(key))); }
+    bool Insert(KeyType key, ValueType value, Transaction* txn = nullptr) {
+        return Insert(std::string_view(EncodeInt64Key(key)), value, txn);
+    }
+    bool Remove(KeyType key, Transaction* txn = nullptr) { return Remove(std::string_view(EncodeInt64Key(key)), txn); }
+    BPlusTreeIterator Begin(KeyType lo) const { return Begin(std::string_view(EncodeInt64Key(lo))); }
 
 
     bool IsEmpty() const;
@@ -151,6 +177,7 @@ public:
     page_id_t RootPageId() const;
 
     int LeafMaxSize() const { return leaf_max_size_; }
+    int KeySize() const { return key_size_; }
     int InternalMaxSize() const { return internal_max_size_; }
 
     // Benchmarks and tests: turn the optimistic first attempt off (every
@@ -217,24 +244,27 @@ private:
     // Runs one write operation: optimistic attempt, pessimistic fallback,
     // OP_END while latches are held, cleanup on exceptions.
     template <typename Optimistic, typename Pessimistic>
-    bool RunWrite(Transaction* txn, OpKind op, KeyType key, ValueType* value,
+    bool RunWrite(Transaction* txn, OpKind op, const char* key, ValueType* value,
                   Optimistic optimistic, Pessimistic pessimistic);
 
-    Attempt InsertOptimistic(KeyType key, ValueType value, WriteContext& ctx);
-    bool InsertPessimistic(KeyType key, ValueType value, WriteContext& ctx);
-    Attempt RemoveOptimistic(KeyType key, WriteContext& ctx, ValueType* removed_value);
-    bool RemovePessimistic(KeyType key, WriteContext& ctx, ValueType* removed_value);
+    Attempt InsertOptimistic(const char* key, ValueType value, WriteContext& ctx);
+    bool InsertPessimistic(const char* key, ValueType value, WriteContext& ctx);
+    Attempt RemoveOptimistic(const char* key, WriteContext& ctx, ValueType* removed_value);
+    bool RemovePessimistic(const char* key, WriteContext& ctx, ValueType* removed_value);
+
+    // Throws std::invalid_argument unless key.size() == KeySize().
+    void CheckKeySize(std::string_view key) const;
 
     // Optimistic descent: shared latches down to the leaf's parent, then an
     // exclusive latch on the leaf. Returns an empty guard if the tree is empty.
     // `leaf_is_root` tells whether the leaf has no parent.
-    PageGuard DescendToLeafForWrite(KeyType key, bool* leaf_is_root);
+    PageGuard DescendToLeafForWrite(const char* key, bool* leaf_is_root);
 
     // Appends the OP_END record that makes a finished Insert/Remove undoable
     // as one logical step (or, while compensating, the CLR that closes an
     // inverse operation). undo_next = the transaction's last LSN before the
     // operation started. No-op without a log manager.
-    void LogOperationEnd(Transaction* txn, OpKind op, KeyType key, ValueType value, lsn_t undo_next);
+    void LogOperationEnd(Transaction* txn, OpKind op, const char* key, ValueType value, lsn_t undo_next);
 
     int LeafMinSize() const { return (leaf_max_size_ + 1) / 2; }          // ceil(max / 2)
     int InternalMinSize() const { return (internal_max_size_ + 1) / 2; }  // ceil(max / 2)
@@ -250,19 +280,17 @@ private:
     bool FixLeafUnderflow(PageGuard& parent, int index, PageGuard node, WriteContext& ctx);
     bool FixInternalUnderflow(PageGuard& parent, int index, PageGuard node, WriteContext& ctx);
 
-    // Removes children[index] and keys[index] (index >= 1) from a node.
-    static void RemoveFromInternal(InternalNode* node, int index);
-
     // After `left` split into left + right, tell the parent (the last guard
     // of ctx.path) that keys >= `separator` now live in `right`.
     // Recurses upward if the parent is full; makes a new root at the top.
-    void InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType separator, page_id_t right);
+    void InsertIntoParent(WriteContext& ctx, page_id_t left, const std::string& separator, page_id_t right);
 
     BufferPoolManager* bpm_;
     page_id_t header_page_id_;
 
     int leaf_max_size_;
     int internal_max_size_;
+    int key_size_;
 
     bool optimistic_ = true;
     mutable std::atomic<std::uint64_t> optimistic_retries_{0};

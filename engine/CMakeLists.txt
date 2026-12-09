@@ -32,6 +32,7 @@ if(MINIDB_BUILD_TESTS)
         tests/buffer_pool_manager_test.cpp
         tests/page_guard_test.cpp
         tests/b_plus_tree_search_test.cpp
+        tests/b_plus_tree_bytes_test.cpp
         tests/b_plus_tree_insert_test.cpp
         tests/b_plus_tree_delete_test.cpp
         tests/extendible_hash_table_test.cpp

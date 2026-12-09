@@ -67,8 +67,8 @@ struct LogRecord {
 
     // kOpEnd
     OpKind op = OpKind::kInsert;
-    page_id_t tree_header_page = kInvalidPageId;
-    std::int64_t key = 0;
+    page_id_t op_page = kInvalidPageId;   // the tree's header page
+    std::string key;                      // key bytes (the tree's key size)
     std::int64_t value = 0;
 
     // kCheckpoint

@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <algorithm>
 #include <cstdio>
 #include <random>
@@ -21,54 +23,86 @@ namespace {
 // ---------------------------------------------------------------
 
 TEST(BPlusTreeNodeTest, CapacitiesMatchTheMath) {
-    EXPECT_EQ(kLeafCapacity, 254);       // 8 + 16 + 254 * 16 = 4088 (255 would be 4104)
-    EXPECT_EQ(kInternalCapacity, 339);   // 8 + 16 + 339 * 12 = 4092 (340 would be 4104)
-
-    EXPECT_EQ(sizeof(LeafNode), 4088u);
-    // 4092 bytes of data, padded by the compiler to 4096: a struct's size is
-    // rounded up to a multiple of its strictest member alignment (8, for the
-    // int64 keys) so that arrays of it stay aligned.
-    EXPECT_EQ(sizeof(InternalNode), 4096u);
+    EXPECT_EQ(kLeafCapacity, 254);       // 24 + 254 * (8 + 8) = 4088 (255 would be 4104)
+    EXPECT_EQ(kInternalCapacity, 339);   // 24 + 339 * (8 + 4) = 4092 (340 would be 4104)
+    EXPECT_EQ(LeafCapacity(32), 101);    // 24 + 101 * 40 = 4064 (102 would be 4104)
+    EXPECT_EQ(LeafCapacity(kMaxKeySize), 15);
+    EXPECT_EQ(InternalCapacity(kMaxKeySize), 15);
 }
 
 
+// The order of encoded int64 keys under memcmp is numeric order, including
+// across zero and at the extremes.
+TEST(BPlusTreeNodeTest, Int64KeyEncodingSortsNumerically) {
+    std::vector<std::int64_t> values = {std::numeric_limits<std::int64_t>::min(), -1000, -1, 0, 1, 255, 256,
+                                        1000, std::numeric_limits<std::int64_t>::max()};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        std::string a = EncodeInt64Key(values[i]);
+        EXPECT_EQ(DecodeInt64Key(a.data()), values[i]);
+        for (std::size_t j = 0; j < values.size(); ++j) {
+            std::string b = EncodeInt64Key(values[j]);
+            int c = CompareKeys(a.data(), b.data(), 8);
+            EXPECT_EQ(c < 0, values[i] < values[j]) << values[i] << " vs " << values[j];
+            EXPECT_EQ(c == 0, values[i] == values[j]);
+        }
+    }
+}
+
+
+// A node lives in a whole page buffer: its arrays run past the struct.
+struct alignas(8) PageBuffer {
+    char bytes[kPageSize] = {};
+};
+
+
 TEST(BPlusTreeNodeTest, LeafLowerBoundAndLookup) {
-    LeafNode leaf;
-    leaf.Init();
+    PageBuffer page;
+    LeafNode& leaf = *reinterpret_cast<LeafNode*>(page.bytes);
+    leaf.Init(8);
 
-    leaf.keys[0] = 10;  leaf.values[0] = 100;
-    leaf.keys[1] = 20;  leaf.values[1] = 200;
-    leaf.keys[2] = 30;  leaf.values[2] = 300;
-    leaf.header.size = 3;
+    leaf.InsertAt(0, EncodeInt64Key(30).data(), 300);
+    leaf.InsertAt(0, EncodeInt64Key(10).data(), 100);
+    leaf.InsertAt(1, EncodeInt64Key(20).data(), 200);   // in the middle: shifts 30 right
+    ASSERT_EQ(leaf.Size(), 3);
 
-    EXPECT_EQ(leaf.LowerBound(5), 0);
-    EXPECT_EQ(leaf.LowerBound(10), 0);
-    EXPECT_EQ(leaf.LowerBound(15), 1);
-    EXPECT_EQ(leaf.LowerBound(30), 2);
-    EXPECT_EQ(leaf.LowerBound(35), 3);   // past the end
+    auto lb = [&](std::int64_t k) { return leaf.LowerBound(EncodeInt64Key(k).data()); };
+    auto find = [&](std::int64_t k) { return leaf.Lookup(EncodeInt64Key(k).data()); };
+    EXPECT_EQ(lb(5), 0);
+    EXPECT_EQ(lb(10), 0);
+    EXPECT_EQ(lb(15), 1);
+    EXPECT_EQ(lb(30), 2);
+    EXPECT_EQ(lb(35), 3);   // past the end
 
-    EXPECT_EQ(leaf.Lookup(20), 200);
-    EXPECT_EQ(leaf.Lookup(25), std::nullopt);
-    EXPECT_EQ(leaf.Lookup(35), std::nullopt);
+    EXPECT_EQ(find(20), 200);
+    EXPECT_EQ(find(25), std::nullopt);
+    EXPECT_EQ(find(35), std::nullopt);
+
+    leaf.RemoveAt(0);
+    EXPECT_EQ(DecodeInt64Key(leaf.KeyAt(0)), 20);
+    EXPECT_EQ(leaf.ValueAt(1), 300);
 }
 
 
 TEST(BPlusTreeNodeTest, InternalChildIndexBoundaries) {
-    InternalNode node;
-    node.Init();
+    PageBuffer page;
+    InternalNode& node = *reinterpret_cast<InternalNode*>(page.bytes);
+    node.Init(8);
 
     // children: c0 | 10 | c1 | 20 | c2 | 30 | c3
-    node.keys[1] = 10;
-    node.keys[2] = 20;
-    node.keys[3] = 30;
-    node.header.size = 4;
+    node.SetChildAt(0, 100);
+    node.header.size = 1;
+    node.InsertAt(1, EncodeInt64Key(10).data(), 101);
+    node.InsertAt(2, EncodeInt64Key(20).data(), 102);
+    node.InsertAt(3, EncodeInt64Key(30).data(), 103);
 
-    EXPECT_EQ(node.ChildIndex(5), 0);    // below every separator
-    EXPECT_EQ(node.ChildIndex(10), 1);   // equal to separator: go RIGHT
-    EXPECT_EQ(node.ChildIndex(19), 1);
-    EXPECT_EQ(node.ChildIndex(20), 2);
-    EXPECT_EQ(node.ChildIndex(30), 3);
-    EXPECT_EQ(node.ChildIndex(99), 3);
+    auto child = [&](std::int64_t k) { return node.ChildIndex(EncodeInt64Key(k).data()); };
+    EXPECT_EQ(child(5), 0);    // below every separator
+    EXPECT_EQ(child(10), 1);   // equal to separator: go RIGHT
+    EXPECT_EQ(child(19), 1);
+    EXPECT_EQ(child(20), 2);
+    EXPECT_EQ(child(30), 3);
+    EXPECT_EQ(child(99), 3);
+    EXPECT_EQ(node.ChildFor(EncodeInt64Key(25).data()), 102);
 }
 
 
@@ -115,14 +149,12 @@ void BuildTree(BufferPoolManager* bpm, const BPlusTree& tree,
         PageGuard guard = NewPageGuard(bpm, &pid);
 
         LeafNode* leaf = guard.As<LeafNode>();
-        leaf->Init();
+        leaf->Init(8);
 
         std::size_t end = std::min(keys.size(), start + leaf_fill);
 
         for (std::size_t i = start; i < end; ++i) {
-            leaf->keys[leaf->header.size] = keys[i];
-            leaf->values[leaf->header.size] = ValueFor(keys[i]);
-            ++leaf->header.size;
+            leaf->InsertAt(leaf->Size(), EncodeInt64Key(keys[i]).data(), ValueFor(keys[i]));
         }
 
         if (prev.IsValid()) {
@@ -146,19 +178,18 @@ void BuildTree(BufferPoolManager* bpm, const BPlusTree& tree,
             PageGuard guard = NewPageGuard(bpm, &pid);
 
             InternalNode* node = guard.As<InternalNode>();
-            node->Init();
+            node->Init(8);
 
             std::size_t end = std::min(level.size(), start + fanout);
 
             for (std::size_t i = start; i < end; ++i) {
-                int slot = node->header.size;
-                node->children[slot] = level[i].second;
-
-                if (slot > 0) {
-                    node->keys[slot] = level[i].first;  // smallest key of that child
+                if (node->Size() == 0) {
+                    node->SetChildAt(0, level[i].second);   // child 0 has no separator
+                    node->header.size = 1;
+                } else {
+                    // separator = smallest key of that child
+                    node->InsertAt(node->Size(), EncodeInt64Key(level[i].first).data(), level[i].second);
                 }
-
-                ++node->header.size;
             }
 
             guard.MarkDirty();

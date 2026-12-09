@@ -3,6 +3,7 @@
 #include <cstring>
 #include <sstream>
 
+#include "minidb/b_plus_tree_page.h"   // DecodeInt64Key
 #include "minidb/crc32.h"
 
 namespace minidb {
@@ -85,8 +86,13 @@ std::string LogRecord::Describe() const {
             if (type == LogRecordType::kClrPage) s << " undo_next " << undo_next;
             break;
         case LogRecordType::kOpEnd:
-            s << (op == OpKind::kInsert ? " insert" : " remove") << " key " << key
-              << " (tree " << tree_header_page << ") undo_next " << undo_next;
+            s << (op == OpKind::kInsert ? " insert" : " remove") << " key ";
+            if (key.size() == 8) {
+                s << DecodeInt64Key(key.data());   // an int64 tree: show the number
+            } else {
+                s << key.size() << " bytes";
+            }
+            s << " (tree " << op_page << ") undo_next " << undo_next;
             break;
         case LogRecordType::kClr:
             s << " undo_next " << undo_next;
@@ -130,11 +136,12 @@ void SerializeLogRecord(LogRecord& r, std::vector<char>* out) {
             break;
         case LogRecordType::kOpEnd:
             Put<std::uint8_t>(out, static_cast<std::uint8_t>(r.op));
-            out->insert(out->end(), 3, 0);   // padding
-            Put<std::int32_t>(out, r.tree_header_page);
-            Put<std::int64_t>(out, r.key);
+            out->insert(out->end(), 1, 0);   // padding
+            Put<std::uint16_t>(out, static_cast<std::uint16_t>(r.key.size()));
+            Put<std::int32_t>(out, r.op_page);
             Put<std::int64_t>(out, r.value);
             Put<std::uint64_t>(out, r.undo_next);
+            out->insert(out->end(), r.key.begin(), r.key.end());
             break;
         case LogRecordType::kClr:
             Put<std::uint64_t>(out, r.undo_next);
@@ -217,11 +224,14 @@ std::optional<LogRecord> DeserializeLogRecord(const char* data, std::size_t avai
                  in.Get(&r.undo_next) && in.GetBytes(&r.after, len);
             break;
         case LogRecordType::kOpEnd: {
-            std::uint8_t op;
-            std::uint8_t pad[3];
-            ok = in.Get(&op) && in.Get(&pad) && in.Get(&r.tree_header_page) &&
-                 in.Get(&r.key) && in.Get(&r.value) && in.Get(&r.undo_next);
+            std::uint8_t op = 0;
+            std::uint8_t pad = 0;
+            std::uint16_t key_len = 0;
+            std::vector<char> key;
+            ok = in.Get(&op) && in.Get(&pad) && in.Get(&key_len) && in.Get(&r.op_page) &&
+                 in.Get(&r.value) && in.Get(&r.undo_next) && in.GetBytes(&key, key_len);
             r.op = static_cast<OpKind>(op);
+            r.key.assign(key.begin(), key.end());
             break;
         }
         case LogRecordType::kClr:

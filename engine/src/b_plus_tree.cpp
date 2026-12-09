@@ -1,7 +1,6 @@
 #include "minidb/b_plus_tree.h"
 
 #include <algorithm>
-#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -14,17 +13,25 @@
 namespace minidb {
 
 BPlusTree::BPlusTree(BufferPoolManager* bpm, page_id_t header_page_id,
-                     int leaf_max_size, int internal_max_size, Transaction* txn)
+                     int leaf_max_size, int internal_max_size, Transaction* txn, int key_size)
     : bpm_(bpm),
       header_page_id_(header_page_id),
       leaf_max_size_(leaf_max_size),
-      internal_max_size_(internal_max_size) {
+      internal_max_size_(internal_max_size),
+      key_size_(key_size) {
 
     if (header_page_id_ == kInvalidPageId) {
+        if (key_size_ < 1 || key_size_ > kMaxKeySize) {
+            throw std::invalid_argument("invalid B+ tree key size");
+        }
+        // 0 = as many as fit in a page.
+        if (leaf_max_size_ == 0) leaf_max_size_ = LeafCapacity(key_size_);
+        if (internal_max_size_ == 0) internal_max_size_ = InternalCapacity(key_size_);
+
         // A split needs room for at least 2 keys / 3 children, and a node
         // can never hold more than physically fits in its page.
-        if (leaf_max_size_ < 2 || leaf_max_size_ > kLeafCapacity ||
-            internal_max_size_ < 3 || internal_max_size_ > kInternalCapacity) {
+        if (leaf_max_size_ < 2 || leaf_max_size_ > LeafCapacity(key_size_) ||
+            internal_max_size_ < 3 || internal_max_size_ > InternalCapacity(key_size_)) {
             throw std::invalid_argument("invalid B+ tree node size limits");
         }
 
@@ -36,11 +43,23 @@ BPlusTree::BPlusTree(BufferPoolManager* bpm, page_id_t header_page_id,
         h->root_page_id = kInvalidPageId;
         h->leaf_max_size = leaf_max_size_;
         h->internal_max_size = internal_max_size_;
+        h->key_size = key_size_;
     } else {
-        // Existing tree: use the limits it was created with.
+        // Existing tree: use the limits and key size it was created with.
         PageGuard header = FetchPageRead(bpm_, header_page_id_);
         leaf_max_size_ = header.As<TreeHeaderPage>()->leaf_max_size;
         internal_max_size_ = header.As<TreeHeaderPage>()->internal_max_size;
+        key_size_ = header.As<TreeHeaderPage>()->key_size;
+    }
+}
+
+
+void BPlusTree::CheckKeySize(std::string_view key) const {
+    // A key of the wrong size would make memcmp read past it (too short) or
+    // silently ignore its tail (too long).
+    if (key.size() != static_cast<std::size_t>(key_size_)) {
+        throw std::invalid_argument("B+ tree key has " + std::to_string(key.size()) + " bytes, tree uses " +
+                                    std::to_string(key_size_));
     }
 }
 
@@ -87,7 +106,9 @@ bool BPlusTree::SafeForRemove(const PageGuard& node, bool is_root) const {
 // Find: read crabbing
 // ---------------------------------------------------------------
 
-std::optional<ValueType> BPlusTree::Find(KeyType key) const {
+std::optional<ValueType> BPlusTree::Find(std::string_view key_bytes) const {
+    CheckKeySize(key_bytes);
+    const char* key = key_bytes.data();
     PageGuard guard = FetchPageRead(bpm_, header_page_id_);
     page_id_t root = guard.As<TreeHeaderPage>()->root_page_id;
 
@@ -115,7 +136,7 @@ std::optional<ValueType> BPlusTree::Find(KeyType key) const {
 // Write operations: shared driver
 // ---------------------------------------------------------------
 
-void BPlusTree::LogOperationEnd(Transaction* txn, OpKind op, KeyType key, ValueType value,
+void BPlusTree::LogOperationEnd(Transaction* txn, OpKind op, const char* key, ValueType value,
                                 lsn_t undo_next) {
     LogManager* log = bpm_->GetLogManager();
     if (log == nullptr || txn == nullptr) {
@@ -130,8 +151,8 @@ void BPlusTree::LogOperationEnd(Transaction* txn, OpKind op, KeyType key, ValueT
     } else {
         record.type = LogRecordType::kOpEnd;
         record.op = op;
-        record.tree_header_page = header_page_id_;
-        record.key = key;
+        record.op_page = header_page_id_;
+        record.key.assign(key, static_cast<std::size_t>(key_size_));
         record.value = value;
         record.undo_next = undo_next;
     }
@@ -140,7 +161,7 @@ void BPlusTree::LogOperationEnd(Transaction* txn, OpKind op, KeyType key, ValueT
 
 
 template <typename Optimistic, typename Pessimistic>
-bool BPlusTree::RunWrite(Transaction* txn, OpKind op, KeyType key, ValueType* value,
+bool BPlusTree::RunWrite(Transaction* txn, OpKind op, const char* key, ValueType* value,
                          Optimistic optimistic, Pessimistic pessimistic) {
     // A checkpoint must not run while this operation is half-done.
     std::shared_lock<std::shared_mutex> no_checkpoint(bpm_->CheckpointLatch());
@@ -194,7 +215,7 @@ bool BPlusTree::RunWrite(Transaction* txn, OpKind op, KeyType key, ValueType* va
 }
 
 
-PageGuard BPlusTree::DescendToLeafForWrite(KeyType key, bool* leaf_is_root) {
+PageGuard BPlusTree::DescendToLeafForWrite(const char* key, bool* leaf_is_root) {
     PageGuard header = FetchPageRead(bpm_, header_page_id_);
     page_id_t root = header.As<TreeHeaderPage>()->root_page_id;
     if (root == kInvalidPageId) {
@@ -232,7 +253,9 @@ PageGuard BPlusTree::DescendToLeafForWrite(KeyType key, bool* leaf_is_root) {
 // Insert
 // ---------------------------------------------------------------
 
-bool BPlusTree::Insert(KeyType key, ValueType value, Transaction* txn) {
+bool BPlusTree::Insert(std::string_view key_bytes, ValueType value, Transaction* txn) {
+    CheckKeySize(key_bytes);
+    const char* key = key_bytes.data();
     return RunWrite(
         txn, OpKind::kInsert, key, &value,
         [&](WriteContext& ctx) { return InsertOptimistic(key, value, ctx); },
@@ -240,7 +263,7 @@ bool BPlusTree::Insert(KeyType key, ValueType value, Transaction* txn) {
 }
 
 
-BPlusTree::Attempt BPlusTree::InsertOptimistic(KeyType key, ValueType value, WriteContext& ctx) {
+BPlusTree::Attempt BPlusTree::InsertOptimistic(const char* key, ValueType value, WriteContext& ctx) {
     bool leaf_is_root = false;
     PageGuard leaf_guard = DescendToLeafForWrite(key, &leaf_is_root);
     if (!leaf_guard.IsValid()) {
@@ -250,7 +273,7 @@ BPlusTree::Attempt BPlusTree::InsertOptimistic(KeyType key, ValueType value, Wri
     const LeafNode* leaf = leaf_guard.As<LeafNode>();
     int n = leaf->Size();
     int pos = leaf->LowerBound(key);
-    if (pos < n && leaf->keys[pos] == key) {
+    if (pos < n && CompareKeys(leaf->KeyAt(pos), key, key_size_) == 0) {
         return Attempt::kNotFound;   // duplicate: nothing to do
     }
     if (n >= leaf_max_size_) {
@@ -259,17 +282,12 @@ BPlusTree::Attempt BPlusTree::InsertOptimistic(KeyType key, ValueType value, Wri
 
     PageGuard& g = ctx.Keep(std::move(leaf_guard));
     g.BeginWrite(ctx.txn);
-    LeafNode* w = g.As<LeafNode>();
-    std::copy_backward(w->keys + pos, w->keys + n, w->keys + n + 1);
-    std::copy_backward(w->values + pos, w->values + n, w->values + n + 1);
-    w->keys[pos] = key;
-    w->values[pos] = value;
-    ++w->header.size;
+    g.As<LeafNode>()->InsertAt(pos, key, value);
     return Attempt::kDone;
 }
 
 
-bool BPlusTree::InsertPessimistic(KeyType key, ValueType value, WriteContext& ctx) {
+bool BPlusTree::InsertPessimistic(const char* key, ValueType value, WriteContext& ctx) {
     ctx.header = FetchPageWrite(bpm_, header_page_id_);
     page_id_t root = ctx.header.As<TreeHeaderPage>()->root_page_id;
 
@@ -279,10 +297,8 @@ bool BPlusTree::InsertPessimistic(KeyType key, ValueType value, WriteContext& ct
         PageGuard& g = ctx.Keep(NewPageWrite(bpm_, &leaf_pid));
         g.BeginWrite(ctx.txn);
         LeafNode* leaf = g.As<LeafNode>();
-        leaf->Init();
-        leaf->keys[0] = key;
-        leaf->values[0] = value;
-        leaf->header.size = 1;
+        leaf->Init(key_size_);
+        leaf->InsertAt(0, key, value);
         SetRootPageId(ctx.header, leaf_pid, ctx.txn);
         return true;
     }
@@ -308,7 +324,7 @@ bool BPlusTree::InsertPessimistic(KeyType key, ValueType value, WriteContext& ct
     int pos = leaf->LowerBound(key);
 
     // 2) Unique keys: refuse duplicates.
-    if (pos < n && leaf->keys[pos] == key) {
+    if (pos < n && CompareKeys(leaf->KeyAt(pos), key, key_size_) == 0) {
         return false;
     }
 
@@ -317,11 +333,7 @@ bool BPlusTree::InsertPessimistic(KeyType key, ValueType value, WriteContext& ct
     // 3) Room in the leaf (possible: another thread may have removed a key
     //    since the optimistic attempt).
     if (n < leaf_max_size_) {
-        std::copy_backward(leaf->keys + pos, leaf->keys + n, leaf->keys + n + 1);
-        std::copy_backward(leaf->values + pos, leaf->values + n, leaf->values + n + 1);
-        leaf->keys[pos] = key;
-        leaf->values[pos] = value;
-        ++leaf->header.size;
+        leaf->InsertAt(pos, key, value);
         return true;
     }
 
@@ -332,24 +344,28 @@ bool BPlusTree::InsertPessimistic(KeyType key, ValueType value, WriteContext& ct
     right_guard.BeginWrite(ctx.txn);
 
     // All n + 1 entries in sorted order, including the new one.
-    std::vector<KeyType> tmp_keys(leaf->keys, leaf->keys + n);
-    std::vector<ValueType> tmp_values(leaf->values, leaf->values + n);
-    tmp_keys.insert(tmp_keys.begin() + pos, key);
+    std::vector<std::string> tmp_keys;
+    std::vector<ValueType> tmp_values;
+    for (int i = 0; i < n; ++i) {
+        tmp_keys.push_back(leaf->KeyString(i));
+        tmp_values.push_back(leaf->ValueAt(i));
+    }
+    tmp_keys.insert(tmp_keys.begin() + pos, std::string(key, static_cast<std::size_t>(key_size_)));
     tmp_values.insert(tmp_values.begin() + pos, value);
 
     int total = n + 1;
     int left_count = (total + 1) / 2;   // left gets the bigger half
-    int right_count = total - left_count;
 
     LeafNode* right = right_guard.As<LeafNode>();
-    right->Init();
-    std::copy(tmp_keys.begin() + left_count, tmp_keys.end(), right->keys);
-    std::copy(tmp_values.begin() + left_count, tmp_values.end(), right->values);
-    right->header.size = right_count;
+    right->Init(key_size_);
+    for (int i = left_count; i < total; ++i) {
+        right->InsertAt(i - left_count, tmp_keys[i].data(), tmp_values[i]);
+    }
 
-    std::copy(tmp_keys.begin(), tmp_keys.begin() + left_count, leaf->keys);
-    std::copy(tmp_values.begin(), tmp_values.begin() + left_count, leaf->values);
-    leaf->header.size = left_count;
+    leaf->header.size = 0;
+    for (int i = 0; i < left_count; ++i) {
+        leaf->InsertAt(i, tmp_keys[i].data(), tmp_values[i]);
+    }
 
     // Keep the leaf chain intact: left -> right -> (old right neighbour).
     right->header.next_leaf = leaf->header.next_leaf;
@@ -357,7 +373,7 @@ bool BPlusTree::InsertPessimistic(KeyType key, ValueType value, WriteContext& ct
 
     // COPY UP: the right leaf's first key goes to the parent as a separator,
     // and it also stays in the leaf (leaves must hold every key).
-    KeyType separator = right->keys[0];
+    std::string separator = right->KeyString(0);
     page_id_t left_pid = leaf_guard.PageId();
 
     // The leaf is done; ctx.path must now hold only its ancestors.
@@ -369,7 +385,7 @@ bool BPlusTree::InsertPessimistic(KeyType key, ValueType value, WriteContext& ct
 }
 
 
-void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType separator, page_id_t right) {
+void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, const std::string& separator, page_id_t right) {
     // No parent left in the path: `left` was the root. Make a new root above
     // both halves. This is the ONLY place the tree grows taller (it grows at
     // the top, so every leaf stays at the same depth). The header is still
@@ -383,11 +399,10 @@ void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType sepa
         root_guard.BeginWrite(ctx.txn);
 
         InternalNode* root = root_guard.As<InternalNode>();
-        root->Init();
-        root->children[0] = left;
-        root->children[1] = right;
-        root->keys[1] = separator;
-        root->header.size = 2;
+        root->Init(key_size_);
+        root->SetChildAt(0, left);
+        root->header.size = 1;
+        root->InsertAt(1, separator.data(), right);
 
         SetRootPageId(ctx.header, root_pid, ctx.txn);
         return;
@@ -400,15 +415,11 @@ void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType sepa
 
     // `left` is the child whose range contained `separator`, so the new
     // child goes right after it.
-    int pos = node->ChildIndex(separator) + 1;
+    int pos = node->ChildIndex(separator.data()) + 1;
 
     // Room in the parent: shift children[pos..] and keys[pos..] right.
     if (n < internal_max_size_) {
-        std::copy_backward(node->children + pos, node->children + n, node->children + n + 1);
-        std::copy_backward(node->keys + pos, node->keys + n, node->keys + n + 1);
-        node->children[pos] = right;
-        node->keys[pos] = separator;
-        ++node->header.size;
+        node->InsertAt(pos, separator.data(), right);
 
         ctx.kept.push_back(std::move(ctx.path.back()));
         ctx.path.pop_back();
@@ -422,8 +433,12 @@ void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType sepa
 
     // n + 1 children and their separators, in order. tmp_keys[0] is unused,
     // exactly like keys[0] in the node.
-    std::vector<page_id_t> tmp_children(node->children, node->children + n);
-    std::vector<KeyType> tmp_keys(node->keys, node->keys + n);
+    std::vector<page_id_t> tmp_children;
+    std::vector<std::string> tmp_keys;
+    for (int i = 0; i < n; ++i) {
+        tmp_children.push_back(node->ChildAt(i));
+        tmp_keys.push_back(node->KeyString(i));   // tmp_keys[0] is the unused keys[0]
+    }
     tmp_children.insert(tmp_children.begin() + pos, right);
     tmp_keys.insert(tmp_keys.begin() + pos, separator);
 
@@ -432,19 +447,22 @@ void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType sepa
 
     // PUSH UP: the key between the two halves moves to the parent and is
     // NOT kept in either half (it is only a signpost).
-    KeyType push_up = tmp_keys[left_count];
+    std::string push_up = tmp_keys[left_count];
 
+    // Each half is rebuilt: child 0 alone (its keys[0] is never read), then
+    // (separator, child) pairs.
     InternalNode* sibling = new_guard.As<InternalNode>();
-    sibling->Init();
-    for (int j = 0; j < total - left_count; ++j) {
-        sibling->children[j] = tmp_children[left_count + j];
-        sibling->keys[j] = (j == 0) ? 0 : tmp_keys[left_count + j];  // keys[0] unused
+    sibling->Init(key_size_);
+    sibling->SetChildAt(0, tmp_children[left_count]);
+    sibling->header.size = 1;
+    for (int j = 1; j < total - left_count; ++j) {
+        sibling->InsertAt(j, tmp_keys[left_count + j].data(), tmp_children[left_count + j]);
     }
-    sibling->header.size = total - left_count;
 
-    std::copy(tmp_children.begin(), tmp_children.begin() + left_count, node->children);
-    std::copy(tmp_keys.begin(), tmp_keys.begin() + left_count, node->keys);
-    node->header.size = left_count;
+    node->header.size = 1;   // children[0] stays where it is
+    for (int j = 1; j < left_count; ++j) {
+        node->InsertAt(j, tmp_keys[j].data(), tmp_children[j]);
+    }
 
     page_id_t parent_pid = guard.PageId();
     ctx.kept.push_back(std::move(ctx.path.back()));
@@ -459,18 +477,24 @@ void BPlusTree::InsertIntoParent(WriteContext& ctx, page_id_t left, KeyType sepa
 // Remove
 // ---------------------------------------------------------------
 
-bool BPlusTree::Remove(KeyType key, Transaction* txn) {
+bool BPlusTree::Remove(std::string_view key_bytes, Transaction* txn, ValueType* removed_out) {
+    CheckKeySize(key_bytes);
+    const char* key = key_bytes.data();
     ValueType removed_value = 0;
     // The removed value is logged in the OP_END so that rollback can put the
     // exact pair back.
-    return RunWrite(
+    bool removed = RunWrite(
         txn, OpKind::kRemove, key, &removed_value,
         [&](WriteContext& ctx) { return RemoveOptimistic(key, ctx, &removed_value); },
         [&](WriteContext& ctx) { return RemovePessimistic(key, ctx, &removed_value); });
+    if (removed && removed_out != nullptr) {
+        *removed_out = removed_value;
+    }
+    return removed;
 }
 
 
-BPlusTree::Attempt BPlusTree::RemoveOptimistic(KeyType key, WriteContext& ctx, ValueType* removed_value) {
+BPlusTree::Attempt BPlusTree::RemoveOptimistic(const char* key, WriteContext& ctx, ValueType* removed_value) {
     bool leaf_is_root = false;
     PageGuard leaf_guard = DescendToLeafForWrite(key, &leaf_is_root);
     if (!leaf_guard.IsValid()) {
@@ -480,7 +504,7 @@ BPlusTree::Attempt BPlusTree::RemoveOptimistic(KeyType key, WriteContext& ctx, V
     const LeafNode* leaf = leaf_guard.As<LeafNode>();
     int n = leaf->Size();
     int pos = leaf->LowerBound(key);
-    if (pos >= n || leaf->keys[pos] != key) {
+    if (pos >= n || CompareKeys(leaf->KeyAt(pos), key, key_size_) != 0) {
         return Attempt::kNotFound;
     }
     if (!SafeForRemove(leaf_guard, leaf_is_root)) {
@@ -490,15 +514,13 @@ BPlusTree::Attempt BPlusTree::RemoveOptimistic(KeyType key, WriteContext& ctx, V
     PageGuard& g = ctx.Keep(std::move(leaf_guard));
     g.BeginWrite(ctx.txn);
     LeafNode* w = g.As<LeafNode>();
-    *removed_value = w->values[pos];
-    std::copy(w->keys + pos + 1, w->keys + n, w->keys + pos);
-    std::copy(w->values + pos + 1, w->values + n, w->values + pos);
-    --w->header.size;
+    *removed_value = w->ValueAt(pos);
+    w->RemoveAt(pos);
     return Attempt::kDone;
 }
 
 
-bool BPlusTree::RemovePessimistic(KeyType key, WriteContext& ctx, ValueType* removed_value) {
+bool BPlusTree::RemovePessimistic(const char* key, WriteContext& ctx, ValueType* removed_value) {
     ctx.header = FetchPageWrite(bpm_, header_page_id_);
     page_id_t root = ctx.header.As<TreeHeaderPage>()->root_page_id;
     if (root == kInvalidPageId) {
@@ -514,7 +536,7 @@ bool BPlusTree::RemovePessimistic(KeyType key, WriteContext& ctx, ValueType* rem
     while (GetNodeType(ctx.path.back().Data()) == NodeType::kInternal) {
         const InternalNode* node = ctx.path.back().As<InternalNode>();
         int idx = node->ChildIndex(key);
-        PageGuard c = FetchPageWrite(bpm_, node->children[idx]);
+        PageGuard c = FetchPageWrite(bpm_, node->ChildAt(idx));
         if (SafeForRemove(c, false)) {
             ctx.ReleaseAncestors();
         } else {
@@ -528,15 +550,13 @@ bool BPlusTree::RemovePessimistic(KeyType key, WriteContext& ctx, ValueType* rem
     LeafNode* leaf = leaf_guard.As<LeafNode>();
     int n = leaf->Size();
     int pos = leaf->LowerBound(key);
-    if (pos >= n || leaf->keys[pos] != key) {
+    if (pos >= n || CompareKeys(leaf->KeyAt(pos), key, key_size_) != 0) {
         return false;  // not in the tree
     }
 
-    *removed_value = leaf->values[pos];
+    *removed_value = leaf->ValueAt(pos);
     leaf_guard.BeginWrite(ctx.txn);
-    std::copy(leaf->keys + pos + 1, leaf->keys + n, leaf->keys + pos);
-    std::copy(leaf->values + pos + 1, leaf->values + n, leaf->values + pos);
-    --leaf->header.size;
+    leaf->RemoveAt(pos);
     int leaf_size = leaf->Size();
 
     // 3) Nothing held above the leaf: either the leaf is the root (the header
@@ -577,7 +597,7 @@ bool BPlusTree::RemovePessimistic(KeyType key, WriteContext& ctx, ValueType* rem
             if (ctx.header.IsValid() && size == 1) {
                 // A root with a single child is useless: that child becomes
                 // the root and the tree gets one level shorter.
-                SetRootPageId(ctx.header, node_guard.As<InternalNode>()->children[0], ctx.txn);
+                SetRootPageId(ctx.header, node_guard.As<InternalNode>()->ChildAt(0), ctx.txn);
                 ctx.to_free.push_back(node_guard.PageId());
             }
             ctx.kept.push_back(std::move(ctx.path.back()));
@@ -604,14 +624,6 @@ bool BPlusTree::RemovePessimistic(KeyType key, WriteContext& ctx, ValueType* rem
 }
 
 
-void BPlusTree::RemoveFromInternal(InternalNode* node, int index) {
-    int n = node->Size();
-    std::copy(node->children + index + 1, node->children + n, node->children + index);
-    std::copy(node->keys + index + 1, node->keys + n, node->keys + index);
-    --node->header.size;
-}
-
-
 // Latch order note for both Fix functions: we hold the parent (write) and the
 // underfull node (write), and then latch the LEFT sibling, i.e. right-to-left.
 // This cannot deadlock:
@@ -634,46 +646,35 @@ bool BPlusTree::FixLeafUnderflow(PageGuard& parent, int index, PageGuard node_in
     // --- Borrow from the LEFT sibling: take its last entry. ---
     PageGuard left_guard;
     if (index > 0) {
-        left_guard = FetchPageWrite(bpm_, p->children[index - 1]);
+        left_guard = FetchPageWrite(bpm_, p->ChildAt(index - 1));
         if (left_guard.As<LeafNode>()->Size() > LeafMinSize()) {
             PageGuard& lg = ctx.Keep(std::move(left_guard));
             lg.BeginWrite(ctx.txn);
             LeafNode* left = lg.As<LeafNode>();
-            int n = leaf->Size();
             int ln = left->Size();
 
-            std::copy_backward(leaf->keys, leaf->keys + n, leaf->keys + n + 1);
-            std::copy_backward(leaf->values, leaf->values + n, leaf->values + n + 1);
-            leaf->keys[0] = left->keys[ln - 1];
-            leaf->values[0] = left->values[ln - 1];
-            ++leaf->header.size;
-            --left->header.size;
+            leaf->InsertAt(0, left->KeyAt(ln - 1), left->ValueAt(ln - 1));
+            left->RemoveAt(ln - 1);
 
             // Separator must equal the first key of the right-hand leaf.
-            p->keys[index] = leaf->keys[0];
+            p->SetKeyAt(index, leaf->KeyAt(0));
             return false;
         }
     }
 
     // --- Borrow from the RIGHT sibling: take its first entry. ---
     if (index + 1 < p->Size()) {
-        PageGuard right_guard = FetchPageWrite(bpm_, p->children[index + 1]);
+        PageGuard right_guard = FetchPageWrite(bpm_, p->ChildAt(index + 1));
         if (right_guard.As<LeafNode>()->Size() > LeafMinSize()) {
             PageGuard& rg = ctx.Keep(std::move(right_guard));
             rg.BeginWrite(ctx.txn);
             LeafNode* right = rg.As<LeafNode>();
-            int n = leaf->Size();
-            int rn = right->Size();
 
-            leaf->keys[n] = right->keys[0];
-            leaf->values[n] = right->values[0];
-            ++leaf->header.size;
-            std::copy(right->keys + 1, right->keys + rn, right->keys);
-            std::copy(right->values + 1, right->values + rn, right->values);
-            --right->header.size;
+            leaf->InsertAt(leaf->Size(), right->KeyAt(0), right->ValueAt(0));
+            right->RemoveAt(0);
 
             // The right leaf's first key changed: update its separator.
-            p->keys[index + 1] = right->keys[0];
+            p->SetKeyAt(index + 1, right->KeyAt(0));
             return false;
         }
 
@@ -681,14 +682,12 @@ bool BPlusTree::FixLeafUnderflow(PageGuard& parent, int index, PageGuard node_in
             // --- MERGE the right sibling into this leaf (we have no left one). ---
             PageGuard& rg = ctx.Keep(std::move(right_guard));   // freed: keep latched until the end
             const LeafNode* right = rg.As<LeafNode>();
-            int ln = leaf->Size();
-            int rn = right->Size();
-            std::copy(right->keys, right->keys + rn, leaf->keys + ln);
-            std::copy(right->values, right->values + rn, leaf->values + ln);
-            leaf->header.size = ln + rn;
+            for (int i = 0; i < right->Size(); ++i) {
+                leaf->InsertAt(leaf->Size(), right->KeyAt(i), right->ValueAt(i));
+            }
             leaf->header.next_leaf = right->header.next_leaf;   // chain skips the freed page
 
-            RemoveFromInternal(p, index + 1);
+            p->RemoveAt(index + 1);
             ctx.to_free.push_back(rg.PageId());
             return true;
         }
@@ -699,14 +698,12 @@ bool BPlusTree::FixLeafUnderflow(PageGuard& parent, int index, PageGuard node_in
     PageGuard& lg = ctx.Keep(std::move(left_guard));
     lg.BeginWrite(ctx.txn);
     LeafNode* left = lg.As<LeafNode>();
-    int ln = left->Size();
-    int n = leaf->Size();
-    std::copy(leaf->keys, leaf->keys + n, left->keys + ln);
-    std::copy(leaf->values, leaf->values + n, left->values + ln);
-    left->header.size = ln + n;
+    for (int i = 0; i < leaf->Size(); ++i) {
+        left->InsertAt(left->Size(), leaf->KeyAt(i), leaf->ValueAt(i));
+    }
     left->header.next_leaf = leaf->header.next_leaf;
 
-    RemoveFromInternal(p, index);
+    p->RemoveAt(index);
     ctx.to_free.push_back(node.PageId());
     return true;
 }
@@ -725,46 +722,38 @@ bool BPlusTree::FixInternalUnderflow(PageGuard& parent, int index, PageGuard nod
     //     key goes UP to replace it, and its last child moves to us. ---
     PageGuard left_guard;
     if (index > 0) {
-        left_guard = FetchPageWrite(bpm_, p->children[index - 1]);
+        left_guard = FetchPageWrite(bpm_, p->ChildAt(index - 1));
         if (left_guard.As<InternalNode>()->Size() > InternalMinSize()) {
             PageGuard& lg = ctx.Keep(std::move(left_guard));
             lg.BeginWrite(ctx.txn);
             InternalNode* left = lg.As<InternalNode>();
-            int n = node->Size();
             int ln = left->Size();
 
-            std::copy_backward(node->children, node->children + n, node->children + n + 1);
-            std::copy_backward(node->keys + 1, node->keys + n, node->keys + n + 1);
+            // Insert at position 0 shifts everything (keys[0] included, which
+            // is unused) one to the right; then slot 1 gets the separator.
+            node->InsertAt(0, p->KeyAt(index), left->ChildAt(ln - 1));
+            node->SetKeyAt(1, p->KeyAt(index));      // separator comes down
+            p->SetKeyAt(index, left->KeyAt(ln - 1)); // sibling's last key goes up
 
-            node->children[0] = left->children[ln - 1];
-            node->keys[1] = p->keys[index];          // separator comes down
-            p->keys[index] = left->keys[ln - 1];     // sibling's last key goes up
-
-            --left->header.size;
-            ++node->header.size;
+            left->RemoveAt(ln - 1);
             return false;
         }
     }
 
     // --- Borrow from the RIGHT sibling = rotate left through the parent. ---
     if (index + 1 < p->Size()) {
-        PageGuard right_guard = FetchPageWrite(bpm_, p->children[index + 1]);
+        PageGuard right_guard = FetchPageWrite(bpm_, p->ChildAt(index + 1));
         if (right_guard.As<InternalNode>()->Size() > InternalMinSize()) {
             PageGuard& rg = ctx.Keep(std::move(right_guard));
             rg.BeginWrite(ctx.txn);
             InternalNode* right = rg.As<InternalNode>();
-            int n = node->Size();
-            int rn = right->Size();
 
-            node->children[n] = right->children[0];
-            node->keys[n] = p->keys[index + 1];      // separator comes down
-            p->keys[index + 1] = right->keys[1];     // sibling's first key goes up
+            node->InsertAt(node->Size(), p->KeyAt(index + 1), right->ChildAt(0));   // separator comes down
+            p->SetKeyAt(index + 1, right->KeyAt(1));                               // sibling's first key goes up
 
-            std::copy(right->children + 1, right->children + rn, right->children);
-            std::copy(right->keys + 2, right->keys + rn, right->keys + 1);
-
-            --right->header.size;
-            ++node->header.size;
+            // Drop the sibling's child 0; its old child 1 becomes child 0
+            // (whose key slot is unused from now on).
+            right->RemoveAt(0);
             return false;
         }
 
@@ -773,18 +762,13 @@ bool BPlusTree::FixInternalUnderflow(PageGuard& parent, int index, PageGuard nod
             //     separator between them, then all right children follow. ---
             PageGuard& rg = ctx.Keep(std::move(right_guard));
             const InternalNode* right = rg.As<InternalNode>();
-            int ln = node->Size();
-            int rn = right->Size();
 
-            node->keys[ln] = p->keys[index + 1];       // pulled down
-            node->children[ln] = right->children[0];
-            for (int j = 1; j < rn; ++j) {
-                node->keys[ln + j] = right->keys[j];
-                node->children[ln + j] = right->children[j];
+            node->InsertAt(node->Size(), p->KeyAt(index + 1), right->ChildAt(0));   // pulled down
+            for (int j = 1; j < right->Size(); ++j) {
+                node->InsertAt(node->Size(), right->KeyAt(j), right->ChildAt(j));
             }
-            node->header.size = ln + rn;
 
-            RemoveFromInternal(p, index + 1);
+            p->RemoveAt(index + 1);
             ctx.to_free.push_back(rg.PageId());
             return true;
         }
@@ -794,18 +778,13 @@ bool BPlusTree::FixInternalUnderflow(PageGuard& parent, int index, PageGuard nod
     PageGuard& lg = ctx.Keep(std::move(left_guard));
     lg.BeginWrite(ctx.txn);
     InternalNode* left = lg.As<InternalNode>();
-    int ln = left->Size();
-    int n = node->Size();
 
-    left->keys[ln] = p->keys[index];          // pulled down
-    left->children[ln] = node->children[0];
-    for (int j = 1; j < n; ++j) {
-        left->keys[ln + j] = node->keys[j];
-        left->children[ln + j] = node->children[j];
+    left->InsertAt(left->Size(), p->KeyAt(index), node->ChildAt(0));   // pulled down
+    for (int j = 1; j < node->Size(); ++j) {
+        left->InsertAt(left->Size(), node->KeyAt(j), node->ChildAt(j));
     }
-    left->header.size = ln + n;
 
-    RemoveFromInternal(p, index);
+    p->RemoveAt(index);
     ctx.to_free.push_back(node_guard.PageId());
     return true;
 }
@@ -816,19 +795,28 @@ bool BPlusTree::FixInternalUnderflow(PageGuard& parent, int index, PageGuard nod
 // ---------------------------------------------------------------
 
 BPlusTreeIterator::BPlusTreeIterator(const BPlusTree* tree, BufferPoolManager* bpm, PageGuard leaf,
-                                     int index, KeyType resume_from)
-    : tree_(tree), bpm_(bpm), guard_(std::move(leaf)), index_(index), resume_from_(resume_from) {
+                                     int index, std::string resume_from)
+    : tree_(tree), bpm_(bpm), guard_(std::move(leaf)), index_(index), resume_from_(std::move(resume_from)) {
     SkipToValid();
 }
 
 
 void BPlusTreeIterator::Next() {
-    KeyType current = Key();
-    if (current == std::numeric_limits<KeyType>::max()) {
-        guard_.Release();   // nothing can come after the largest possible key
+    // If we must re-descend, continue at the smallest key after this one:
+    // the key plus one, as a big-endian number of key_size bytes. Add 1 to
+    // the last byte; a 0xFF byte wraps to 0x00 and carries to the left.
+    std::string next(KeyBytes());
+    int i = static_cast<int>(next.size()) - 1;
+    while (i >= 0 && static_cast<unsigned char>(next[static_cast<std::size_t>(i)]) == 0xFF) {
+        next[static_cast<std::size_t>(i)] = '\0';
+        --i;
+    }
+    if (i < 0) {
+        guard_.Release();   // all 0xFF: nothing can come after the largest possible key
         return;
     }
-    resume_from_ = current + 1;   // if we must re-descend, continue after this key
+    next[static_cast<std::size_t>(i)] = static_cast<char>(static_cast<unsigned char>(next[static_cast<std::size_t>(i)]) + 1);
+    resume_from_ = std::move(next);
     ++index_;
     SkipToValid();
 }
@@ -858,7 +846,9 @@ void BPlusTreeIterator::SkipToValid() {
 }
 
 
-BPlusTreeIterator BPlusTree::Begin(KeyType lo) const {
+BPlusTreeIterator BPlusTree::Begin(std::string_view lo_bytes) const {
+    CheckKeySize(lo_bytes);
+    const char* lo = lo_bytes.data();
     PageGuard guard = FetchPageRead(bpm_, header_page_id_);
     page_id_t root = guard.As<TreeHeaderPage>()->root_page_id;
 
@@ -874,12 +864,12 @@ BPlusTreeIterator BPlusTree::Begin(KeyType lo) const {
     // lo may be bigger than every key in this leaf; SkipToValid then moves
     // on to the next leaf.
     int index = guard.As<LeafNode>()->LowerBound(lo);
-    return BPlusTreeIterator(this, bpm_, std::move(guard), index, lo);
+    return BPlusTreeIterator(this, bpm_, std::move(guard), index, std::string(lo_bytes));
 }
 
 
 BPlusTreeIterator BPlusTree::Begin() const {
-    return Begin(std::numeric_limits<KeyType>::min());
+    return Begin(std::string(static_cast<std::size_t>(key_size_), '\0'));   // the smallest possible key
 }
 
 
@@ -896,7 +886,7 @@ int BPlusTree::Height() const {
 
     // Every leaf is at the same depth, so following child 0 is enough.
     while (GetNodeType(guard.Data()) == NodeType::kInternal) {
-        guard = FetchPageRead(bpm_, guard.As<InternalNode>()->children[0]);
+        guard = FetchPageRead(bpm_, guard.As<InternalNode>()->ChildAt(0));
         ++height;
     }
 
@@ -925,8 +915,9 @@ TreeStats BPlusTree::Stats() const {
             if (GetNodeType(guard.Data()) == NodeType::kInternal) {
                 const InternalNode* node = guard.As<InternalNode>();
                 ++stats.internal_pages;
-                next_level.insert(next_level.end(), node->children,
-                                  node->children + node->Size());
+                for (int i = 0; i < node->Size(); ++i) {
+                    next_level.push_back(node->ChildAt(i));
+                }
             } else {
                 ++stats.leaf_pages;
                 stats.num_keys += guard.As<LeafNode>()->Size();
@@ -959,7 +950,9 @@ struct IntegrityWalk {
 
     // Every key under `pid` must be in [low, high). has_low / has_high are
     // false for the outermost edges (no bound on that side).
-    void Walk(page_id_t pid, bool has_low, KeyType low, bool has_high, KeyType high,
+    // Keys are compared as std::string: its compare() orders bytes as
+    // unsigned char, exactly like memcmp.
+    void Walk(page_id_t pid, bool has_low, const std::string& low, bool has_high, const std::string& high,
               int depth, bool is_root) {
         if (!error.empty()) return;
 
@@ -969,7 +962,7 @@ struct IntegrityWalk {
         PageGuard guard = FetchPageRead(bpm, pid);
         NodeType type = GetNodeType(guard.Data());
 
-        auto in_range = [&](KeyType k) {
+        auto in_range = [&](const std::string& k) {
             return (!has_low || k >= low) && (!has_high || k < high);
         };
 
@@ -981,8 +974,8 @@ struct IntegrityWalk {
             if (n < 1 || n > leaf_max) { error = where.str() + "leaf size out of range"; return; }
             if (!is_root && n < (leaf_max + 1) / 2) { error = where.str() + "leaf underfull"; return; }
             for (int i = 0; i < n; ++i) {
-                if (!in_range(leaf->keys[i])) { error = where.str() + "key outside parent range"; return; }
-                if (i > 0 && leaf->keys[i - 1] >= leaf->keys[i]) { error = where.str() + "keys not sorted"; return; }
+                if (!in_range(leaf->KeyString(i))) { error = where.str() + "key outside parent range"; return; }
+                if (i > 0 && leaf->KeyString(i - 1) >= leaf->KeyString(i)) { error = where.str() + "keys not sorted"; return; }
             }
             leaves.push_back(pid);
             return;
@@ -995,20 +988,24 @@ struct IntegrityWalk {
         if (n < 2 || n > internal_max) { error = where.str() + "internal size out of range"; return; }
         if (!is_root && n < (internal_max + 1) / 2) { error = where.str() + "internal underfull"; return; }
         for (int i = 1; i < n; ++i) {
-            if (!in_range(node->keys[i])) { error = where.str() + "separator outside parent range"; return; }
-            if (i > 1 && node->keys[i - 1] >= node->keys[i]) { error = where.str() + "separators not sorted"; return; }
+            if (!in_range(node->KeyString(i))) { error = where.str() + "separator outside parent range"; return; }
+            if (i > 1 && node->KeyString(i - 1) >= node->KeyString(i)) { error = where.str() + "separators not sorted"; return; }
         }
 
         // Copy what we need and unpin before recursing (small pools).
-        std::vector<page_id_t> children(node->children, node->children + n);
-        std::vector<KeyType> keys(node->keys, node->keys + n);
+        std::vector<page_id_t> children;
+        std::vector<std::string> keys;
+        for (int i = 0; i < n; ++i) {
+            children.push_back(node->ChildAt(i));
+            keys.push_back(node->KeyString(i));
+        }
         guard.Release();
 
         for (int i = 0; i < n && error.empty(); ++i) {
             bool child_has_low = (i == 0) ? has_low : true;
-            KeyType child_low = (i == 0) ? low : keys[i];
+            const std::string& child_low = (i == 0) ? low : keys[i];
             bool child_has_high = (i == n - 1) ? has_high : true;
-            KeyType child_high = (i == n - 1) ? high : keys[i + 1];
+            const std::string& child_high = (i == n - 1) ? high : keys[i + 1];
             Walk(children[i], child_has_low, child_low, child_has_high, child_high, depth + 1, false);
         }
     }
@@ -1024,7 +1021,7 @@ std::string BPlusTree::CheckIntegrity() const {
     }
 
     IntegrityWalk walk(bpm_, leaf_max_size_, internal_max_size_);
-    walk.Walk(root, false, 0, false, 0, 1, true);
+    walk.Walk(root, false, "", false, "", 1, true);
     if (!walk.error.empty()) {
         return walk.error;
     }

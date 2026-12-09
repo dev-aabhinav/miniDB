@@ -75,15 +75,16 @@ private:
             }
 
             for (int i = 0; i < n; ++i) {
-                ASSERT_GE(leaf->keys[i], low) << "leaf " << pid;
-                ASSERT_LT(leaf->keys[i], high) << "leaf " << pid;
+                KeyType k = DecodeInt64Key(leaf->KeyAt(i));
+                ASSERT_GE(k, low) << "leaf " << pid;
+                ASSERT_LT(k, high) << "leaf " << pid;
 
                 if (i > 0) {
-                    ASSERT_LT(leaf->keys[i - 1], leaf->keys[i]) << "leaf " << pid << " unsorted";
+                    ASSERT_LT(DecodeInt64Key(leaf->KeyAt(i - 1)), k) << "leaf " << pid << " unsorted";
                 }
 
-                ASSERT_EQ(leaf->values[i], ValueFor(leaf->keys[i]));
-                keys_in_order_.push_back(leaf->keys[i]);
+                ASSERT_EQ(leaf->ValueAt(i), ValueFor(k));
+                keys_in_order_.push_back(k);
             }
 
             leaves_in_order_.push_back(pid);
@@ -103,17 +104,22 @@ private:
         }
 
         for (int i = 1; i < n; ++i) {
-            ASSERT_GE(node->keys[i], low);
-            ASSERT_LT(node->keys[i], high);
+            ASSERT_GE(DecodeInt64Key(node->KeyAt(i)), low);
+            ASSERT_LT(DecodeInt64Key(node->KeyAt(i)), high);
 
             if (i > 1) {
-                ASSERT_LT(node->keys[i - 1], node->keys[i]) << "internal " << pid << " unsorted";
+                ASSERT_LT(DecodeInt64Key(node->KeyAt(i - 1)), DecodeInt64Key(node->KeyAt(i)))
+                    << "internal " << pid << " unsorted";
             }
         }
 
         // Copy the child list before recursing (recursion fetches other pages).
-        std::vector<page_id_t> children(node->children, node->children + n);
-        std::vector<KeyType> keys(node->keys, node->keys + n);
+        std::vector<page_id_t> children;
+        std::vector<KeyType> keys;
+        for (int i = 0; i < n; ++i) {
+            children.push_back(node->ChildAt(i));
+            keys.push_back(i == 0 ? 0 : DecodeInt64Key(node->KeyAt(i)));   // keys[0] unused
+        }
         guard.Release();
 
         for (int i = 0; i < n; ++i) {
@@ -152,18 +158,22 @@ private:
 inline std::vector<KeyType> LeafKeys(BufferPoolManager* bpm, page_id_t pid) {
     PageGuard guard = FetchPageGuard(bpm, pid);
     const LeafNode* leaf = guard.As<LeafNode>();
-    return std::vector<KeyType>(leaf->keys, leaf->keys + leaf->Size());
+    std::vector<KeyType> keys;
+    for (int i = 0; i < leaf->Size(); ++i) keys.push_back(DecodeInt64Key(leaf->KeyAt(i)));
+    return keys;
 }
 
 inline std::vector<KeyType> SeparatorKeys(BufferPoolManager* bpm, page_id_t pid) {
     PageGuard guard = FetchPageGuard(bpm, pid);
     const InternalNode* node = guard.As<InternalNode>();
-    return std::vector<KeyType>(node->keys + 1, node->keys + node->Size());
+    std::vector<KeyType> keys;
+    for (int i = 1; i < node->Size(); ++i) keys.push_back(DecodeInt64Key(node->KeyAt(i)));
+    return keys;
 }
 
 inline page_id_t ChildAt(BufferPoolManager* bpm, page_id_t pid, int i) {
     PageGuard guard = FetchPageGuard(bpm, pid);
-    return guard.As<InternalNode>()->children[i];
+    return guard.As<InternalNode>()->ChildAt(i);
 }
 
 }  // namespace tree_test

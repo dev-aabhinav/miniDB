@@ -380,7 +380,7 @@ payload by type:
   BEGIN, COMMIT, ABORT  -
   PAGE_WRITE            page_id:i32 | offset:u16 | len:u16 | before[len] | after[len]
   CLR_PAGE              page_id:i32 | offset:u16 | len:u16 | undo_next:u64 | after[len]
-  OP_END                op:u8 | pad:3 | tree_header_page:i32 | key:i64 | value:i64 | undo_next:u64
+  OP_END                op:u8 | pad:1 | key_len:u16 | op_page:i32 | value:i64 | undo_next:u64 | key[key_len]
   CLR                   undo_next:u64
   CHECKPOINT            next_txn_id:u64 | count:u32 | (txn_id:u64, last_lsn:u64) x count
 ```

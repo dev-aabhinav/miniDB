@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "minidb/b_plus_tree_page.h"
 #include "minidb/buffer_pool_manager.h"
 #include "minidb/crc32.h"
 #include "minidb/log_manager.h"
@@ -78,11 +79,16 @@ TEST(LogRecordTest, EveryTypeRoundTrips) {
     LogRecord op;
     op.type = LogRecordType::kOpEnd;
     op.op = OpKind::kRemove;
-    op.tree_header_page = 3;
-    op.key = -42;
+    op.op_page = 3;
+    op.key = EncodeInt64Key(-42);
     op.value = 99;
     op.undo_next = 77;
     records.push_back(op);
+
+    LogRecord op_long = op;   // an index key: any size up to kMaxKeySize
+    op_long.op = OpKind::kInsert;
+    op_long.key = std::string(40, 'k') + std::string(3, '\0');
+    records.push_back(op_long);
 
     LogRecord clr;
     clr.type = LogRecordType::kClr;
@@ -116,6 +122,8 @@ TEST(LogRecordTest, EveryTypeRoundTrips) {
         EXPECT_EQ(back->after, r.after);
         EXPECT_EQ(back->undo_next, r.undo_next);
         EXPECT_EQ(back->key, r.key);
+        EXPECT_EQ(back->op, r.op);
+        EXPECT_EQ(back->op_page, r.op_page);
         EXPECT_EQ(back->value, r.value);
         EXPECT_EQ(back->active_txns, r.active_txns);
         EXPECT_EQ(back->next_txn_id, r.next_txn_id);

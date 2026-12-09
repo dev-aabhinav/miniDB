@@ -82,7 +82,7 @@ lsn_t UndoRecord(const LogRecord& record, Transaction* txn, BufferPoolManager* b
             txn->compensation_undo_next = record.undo_next;
             bool changed = false;
             try {
-                BPlusTree tree(bpm, record.tree_header_page);
+                BPlusTree tree(bpm, record.op_page);
                 if (record.op == OpKind::kInsert) {
                     changed = tree.Remove(record.key, txn);
                 } else {
