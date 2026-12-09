@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M6 (SQL: parser, binder, cost-based planner, Volcano executors, sessions, EXPLAIN). Sections marked *planned* describe
+> **Version:** M7 (HTTP API, visitors, live event stream, crash lab). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -19,7 +19,8 @@ must not tear the same page out of each other's hands (latches and locks). Visit
 ```mermaid
 flowchart TD
     WEB["Web dashboard (React) - planned M8"] -->|HTTP JSON + SSE| API
-    API["API server (cpp-httplib) - planned M7"] --> SQL
+    API["API server (cpp-httplib): visitors, SSE, crash lab - BUILT"] --> SQL
+    API -.->|"fork + exec, SIGKILL"| LAB["Crash-lab worker process (own database) - BUILT"]
     SQL["SQL: lexer, parser, binder, cost-based planner, executors, sessions - BUILT"] --> CAT
     CAT["Catalog, table heap (slotted pages), TableManager, secondary indexes - BUILT"] --> TXN
     TXN["Transactions: strict 2PL lock manager + TransactionalTree - BUILT"] --> IDX
@@ -74,6 +75,14 @@ enforceable in one place.
 | Executors | `sql/executor.*` | Volcano iterators that double as plan nodes: SeqScan, IndexScan, Filter, NestedLoopJoin, IndexNestedLoopJoin, Sort, Limit, Count, Project (ADR 0030). |
 | Session | `sql/session.*` | Runs SQL text: autocommit or BEGIN/COMMIT/ROLLBACK, DML, DDL, EXPLAIN [ANALYZE]; errors as results (ADR 0031). |
 | SQL shell | `tools/sql_shell.cpp` | `minidb_sql <db>`: interactive or scripted SQL. |
+| Event log | `events.*` | Ring buffer of the last 4,096 engine events (evict, page write, split, merge, log flush, checkpoint, commit, abort, lock wait, deadlock, query, crash lab) plus exact per-type counters. Layers publish; the API reads. |
+| Statement deadline | `sql/deadline.*` | A thread-local deadline set per statement; executors and DML loops call `CheckDeadline()` and stop with "statement timeout". |
+| Session policy | `sql/session.*` (`SessionPolicy`) | Per-visitor table namespace, shared tables read-only, table / row / result limits, timeout (ADR 0032). |
+| JSON writer | `server/src/json.cpp` | Builds responses: commas, escaping, invalid UTF-8 replaced, integers above 2^53 as strings. |
+| Visitors | `server/src/visitors.cpp` | Tokens, one SQL session each, rate limits, idle sweeper that drops their tables. |
+| API | `server/src/api.cpp` | cpp-httplib routes ([API.md](API.md)): query, tables, tree, buffer pool, WAL, metrics, SSE, crash lab; CORS and limits (ADR 0034). |
+| Crash lab | `server/src/crash_lab.cpp`, `crashlab_worker.cpp` | Runs, SIGKILLs and recovers a separate worker process, then verifies its data (ADR 0033). |
+| Seed data | `server/src/seed.cpp` | The shared tables `users`, `orders`, `products` with their indexes (deterministic). |
 
 ## 4. Data flow: life of an index operation
 
@@ -316,6 +325,43 @@ UPDATE / DELETE: the planner picks the access path for the WHERE; the session co
 then for each calls `DeleteIf` (X lock, re-read, re-check WHERE) and, for UPDATE, inserts the new version
 computed from the locked row.
 
+### 4.6d Life of an API request (M7)
+
+```mermaid
+sequenceDiagram
+    participant B as browser
+    participant H as httplib worker thread
+    participant V as VisitorManager
+    participant S as visitor's Session
+    participant E as EventLog
+    B->>H: POST /api/query (X-Visitor-Token, body = SQL)
+    H->>V: Find(token)  (401 if unknown)
+    H->>H: token bucket (429), try-lock the visitor's mutex (409 if busy)
+    H->>S: Execute(sql) under the visitor's policy and a 2 s deadline
+    S-->>H: QueryResult (ok or error, rows capped at 1,000)
+    H->>E: Publish(query, engine time, ok, kind)
+    H-->>B: 200 JSON
+    Note over B,E: separately, every 250 ms each /api/events stream sends<br/>EventLog.Since(cursor) + all counters as one SSE message
+```
+
+### 4.6e Life of a crash-lab run (M7)
+
+```mermaid
+sequenceDiagram
+    participant B as browser
+    participant L as CrashLab thread
+    participant W as worker process
+    participant R as recovery process
+    B->>L: POST /api/crashlab/run (202)
+    L->>W: fork + execv "minidb_crashlab work"
+    W-->>L: "ready", "committed N" (pipe)
+    L->>W: after 0.3 to 1.5 s: SIGKILL, then waitpid
+    L->>R: fork + execv "minidb_crashlab recover"
+    R->>R: open the database = analysis, redo, undo
+    R-->>L: recovery stats, total = 20000, consistent
+    B->>L: GET /api/crashlab (poll) or watch crash_lab events
+```
+
 ### 4.7 Life of a transaction with locks
 
 ```mermaid
@@ -361,11 +407,17 @@ until they hold the next one (crabbing).
 | Catalog latch | `shared_mutex` + DDL `mutex` | the in-memory table/index lists | shared per lookup; exclusive while DDL publishes |
 | Statistics mutex | `mutex` | the planner's per-table statistics | each lookup / update (the ANALYZE scan runs outside it) |
 | Session | none (one per client thread) | its open transaction | - |
+| Event log mutex | `mutex` | the ring buffer (counters are atomics) | each publish / read; a leaf: nothing is called while holding it |
+| Visitor mutex (M7) | `mutex` | one visitor's session | a whole request (try-lock: a second request gets 409); the sweeper waits for it |
+| Visitor manager mutex | `mutex` | the token -> visitor map, per-IP counts | each lookup / create; released before touching a visitor |
+| Crash lab mutex | `mutex` | the run's status and log | each status change; not held while publishing events or waiting for processes |
 
 **Lock hierarchy** (always acquired in this order, never the reverse, so no cycle is possible):
 transaction locks (all taken before the operation starts) -> checkpoint latch -> hash directory latch ->
-page latches (tree order: parent before child) -> buffer pool mutex -> log mutex. The lock manager's own
-mutex is never held while calling anything else. Cycles among transaction locks themselves are
+page latches (tree order: parent before child) -> buffer pool mutex -> log mutex -> event log mutex. The lock
+manager's own mutex is never held while calling anything else except the event log. The event log mutex is
+last in every chain, because publishing must be safe from anywhere. In the server, a visitor's mutex comes
+before everything in the engine. Cycles among transaction locks themselves are
 possible (that is a deadlock) and are broken by the detector. Rules: pin, then latch; unlatch, then unpin; never wait for a page latch
 while holding the pool mutex.
 
@@ -499,6 +551,9 @@ cmake -B build -G Ninja && cmake --build build && ctest --test-dir build
 cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON -DMINIDB_BUILD_BENCH=OFF
 cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_TSAN=ON -DMINIDB_BUILD_BENCH=OFF
 ```
+
+The server is built by default (`-DMINIDB_BUILD_SERVER=OFF` to skip it; CMake fetches cpp-httplib).
+Its tests (`server_tests`) start a real server on a free local port and run real crash-lab runs.
 
 ## 8. Decisions
 

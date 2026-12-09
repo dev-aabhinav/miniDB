@@ -3,7 +3,7 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M6 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> **Status: M7 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
 > extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
 > crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
 > strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
@@ -11,7 +11,10 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 > testing in M5 found and fixed two rare recovery bugs in the multi-threaded crash scenario (details
 > in the benchmarks section). M6 added SQL: a hand-written parser, a cost-based planner (whose
 > choices are checked against measured timings), Volcano executors, joins, transactions and EXPLAIN
-> ANALYZE. The API, the dashboard and deployment are in progress.
+> ANALYZE. M7 added an HTTP API: visitors get their own scratch tables next to shared read-only data,
+> a live stream of engine events (splits, evictions, log flushes, commits, deadlocks), views of the B+ tree,
+> buffer pool and log, and a crash lab that SIGKILLs a worker process mid-transaction and verifies the
+> recovery. The dashboard and deployment are in progress.
 > Live demo: not deployed yet.
 
 ## Features
@@ -31,7 +34,9 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | Secondary indexes on any columns (composite, UNIQUE), index scans with prefix ranges | done |
 | SQL: CREATE TABLE / INDEX, INSERT, SELECT (WHERE, two-table JOIN, ORDER BY, LIMIT, COUNT(*)), UPDATE, DELETE, BEGIN / COMMIT / ROLLBACK, ANALYZE | done |
 | Cost-based planner with statistics; `EXPLAIN` and `EXPLAIN ANALYZE` | done |
-| HTTP API + live event stream | planned (M7) |
+| HTTP API ([docs/API.md](docs/API.md)): per-visitor sessions and scratch tables, rate and size limits | done |
+| Live event stream (Server-Sent Events), tree / buffer pool / log views, metrics | done |
+| Crash lab: SIGKILL a worker process mid-transaction, recover, verify | done |
 | Web dashboard (query console, tree view, buffer pool, crash test, performance) | planned (M8) |
 
 ## Quick start (local)
@@ -70,6 +75,18 @@ CREATE UNIQUE INDEX users_id ON users (id);
 INSERT INTO users VALUES (1, 'ann', 31), (2, 'bo', 25);
 EXPLAIN ANALYZE SELECT name FROM users WHERE id = 2;
 ```
+
+API server (creates the shared demo tables on first start; see [docs/API.md](docs/API.md)):
+
+```bash
+./build/minidb_server --data data --port 8080
+curl -s -X POST localhost:8080/api/session                     # -> {"token": "..."}
+curl -s -X POST -H "X-Visitor-Token: <token>" --data "SELECT COUNT(*) FROM orders" localhost:8080/api/query
+curl -s -N localhost:8080/api/events                             # live events, 4 messages a second
+```
+
+Note: creating the shared tables writes a 1.59 GB write-ahead log (measured), because the log is not
+truncated yet. See [docs/API.md](docs/API.md#running-the-server).
 
 Docker: not available yet (M10).
 
@@ -132,7 +149,9 @@ commands and machine specs are in [`bench/results/`](bench/results/).
 | Join with a selective filter: index nested loop vs nested loop | 0.9 ms vs 737 ms |
 | `SELECT * FROM users WHERE id = k` through SQL (parse, plan, execute, autocommit) | 6.8 us |
 | Single-row INSERT statements (table with 2 indexes) | 16,000 / s |
-| Random queries checked against a brute-force reference (differential tests, 40 seeds) | ~40,000, all equal | Index-only results from the
+| Random queries checked against a brute-force reference (differential tests, 40 seeds) | ~40,000, all equal |
+
+Index-only results from the
 original engine (before the page-LSN layout change) are kept in `bench/results/` with their dates.
 
 ## Repository map
@@ -140,10 +159,10 @@ original engine (before the page-LSN layout change) are kept in `bench/results/`
 ```
 engine/   storage engine library (include/minidb, src), unit tests, tools
 bench/    benchmark programs and saved results (bench/results/)
-server/   HTTP API (M7)
+server/   HTTP API server, visitors, crash-lab worker (M7)
 web/      React dashboard (M8)
 deploy/   Dockerfile, supervisor, hosting config (M10)
-docs/     ARCHITECTURE.md, ADRs, and (later) API, BENCHMARKS, DEPLOYMENT, RUNBOOK, SYSTEM_DESIGN
+docs/     ARCHITECTURE.md, API.md, ADRs, and (later) BENCHMARKS, DEPLOYMENT, RUNBOOK, SYSTEM_DESIGN
 ```
 
 ## License
