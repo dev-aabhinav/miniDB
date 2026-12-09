@@ -66,31 +66,43 @@ inline TxnPlan PlanTxn(std::uint64_t seed, std::uint64_t index) {
     return plan;
 }
 
+// With several workload threads, thread t uses keys [t * kKeySpace, (t+1) * kKeySpace)
+// and its own seed, so threads never touch each other's keys (no isolation
+// until M4) but DO share pages, splits and merges.
+inline std::int64_t KeyBase(int thread) { return static_cast<std::int64_t>(thread) * kKeySpace; }
+inline std::uint64_t ThreadSeed(std::uint64_t seed, int thread) {
+    return seed + static_cast<std::uint64_t>(thread) * 7919;   // thread 0 keeps `seed`
+}
+
 // Contents after transactions [0, n) have finished.
-inline std::map<std::int64_t, std::int64_t> ExpectedAfter(std::uint64_t seed, std::uint64_t n) {
+inline std::map<std::int64_t, std::int64_t> ExpectedAfter(std::uint64_t seed, std::uint64_t n,
+                                                          std::int64_t key_base = 0) {
     std::map<std::int64_t, std::int64_t> state;
     for (std::uint64_t i = 0; i < n; ++i) {
         TxnPlan plan = PlanTxn(seed, i);
         if (plan.abort) continue;
         for (const Op& op : plan.ops) {
+            std::int64_t key = key_base + op.key;
             if (op.insert) {
-                state.emplace(op.key, ValueOf(op.key, i));   // no-op if present, like the tree
+                state.emplace(key, ValueOf(key, i));   // no-op if present, like the tree
             } else {
-                state.erase(op.key);
+                state.erase(key);
             }
         }
     }
     return state;
 }
 
-inline void RunTxn(Database& db, BPlusTree& tree, std::uint64_t seed, std::uint64_t index) {
+inline void RunTxn(Database& db, BPlusTree& tree, std::uint64_t seed, std::uint64_t index,
+                   std::int64_t key_base = 0) {
     TxnPlan plan = PlanTxn(seed, index);
     Transaction* txn = db.Begin();
     for (const Op& op : plan.ops) {
+        std::int64_t key = key_base + op.key;
         if (op.insert) {
-            tree.Insert(op.key, ValueOf(op.key, index), txn);
+            tree.Insert(key, ValueOf(key, index), txn);
         } else {
-            tree.Remove(op.key, txn);
+            tree.Remove(key, txn);
         }
     }
     if (plan.abort) {
@@ -181,9 +193,11 @@ inline bool RunInChildAndCrash(const std::string& prefix, const DatabaseOptions&
 
 // Lives in shared memory (mmap MAP_SHARED before fork), so the parent can
 // read what the child published right up to the moment it was killed.
+constexpr int kMaxCrashThreads = 8;
+
 struct SharedProgress {
-    std::atomic<std::uint64_t> completed;     // transactions [0, completed) are decided
-    std::atomic<std::uint64_t> durable_end;   // log bytes known to be fsynced
+    std::atomic<std::uint64_t> completed[kMaxCrashThreads];   // per thread: [0, completed) decided
+    std::atomic<std::uint64_t> durable_end;                   // log bytes known to be fsynced
 };
 
 struct CrashLoopOptions {
@@ -194,7 +208,16 @@ struct CrashLoopOptions {
     std::size_t child_pool_frames = 16;
     int leaf_max = 6;
     int internal_max = 6;
-    int checkpoint_every = 15;    // transactions
+    int checkpoint_every = 15;    // transactions (of thread 0)
+    int threads = 1;              // workload threads in the child (each with its own keys)
+
+    // On every other iteration, wait until the child has finished at least one
+    // transaction (at most 10 s) before the random delay starts. The other
+    // iterations still kill at any moment, including during the child's
+    // recovery. Without this, a slow machine (sanitizers, a loaded CI runner)
+    // could kill every child before it did anything, and the test would
+    // check nothing.
+    bool ensure_progress = true;
 };
 
 struct CrashLoopResult {
@@ -210,20 +233,29 @@ struct CrashLoopResult {
 };
 
 [[noreturn]] inline void CrashLoopChild(const std::string& prefix, page_id_t header,
-                                        const CrashLoopOptions& opt, std::uint64_t start,
+                                        const CrashLoopOptions& opt, const std::uint64_t* start,
                                         SharedProgress* shared) {
     DatabaseOptions o;
     o.pool_frames = opt.child_pool_frames;
     o.durable_observer = [shared](lsn_t end) { shared->durable_end.store(end); };
     Database db(prefix, o);
     BPlusTree tree(db.Bpm(), header);
-    for (std::uint64_t i = start;; ++i) {
-        RunTxn(db, tree, opt.seed, i);
-        shared->completed.store(i + 1);
-        if (static_cast<int>(i % opt.checkpoint_every) == opt.checkpoint_every - 1) {
-            db.Checkpoint();
+
+    auto worker = [&](int t) {
+        for (std::uint64_t i = start[t];; ++i) {
+            RunTxn(db, tree, ThreadSeed(opt.seed, t), i, KeyBase(t));
+            shared->completed[t].store(i + 1);
+            if (t == 0 && static_cast<int>(i % opt.checkpoint_every) == opt.checkpoint_every - 1) {
+                db.Checkpoint();   // waits for the other threads' running operations
+            }
         }
+    };
+    std::vector<std::thread> threads;
+    for (int t = 1; t < opt.threads; ++t) {
+        threads.emplace_back(worker, t);
     }
+    worker(0);   // never returns: the parent kills the whole process
+    std::abort();
 }
 
 // After every kill the parent recovers a COPY of the files (so the original
@@ -231,6 +263,10 @@ struct CrashLoopResult {
 // may be killed while doing so) and checks contents and tree integrity.
 inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOptions& opt) {
     CrashLoopResult result;
+    if (opt.threads < 1 || opt.threads > kMaxCrashThreads) {
+        result.error = "threads must be 1.." + std::to_string(kMaxCrashThreads);
+        return result;
+    }
     RemoveDatabaseFiles(prefix);
     const std::string verify = prefix + "_verify";
 
@@ -254,23 +290,48 @@ inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOp
 
     std::mt19937_64 rng(opt.seed);
     std::uniform_int_distribution<int> delay_us(0, opt.max_delay_us);
-    std::uint64_t start = 0;
+    std::uint64_t start[kMaxCrashThreads] = {};
 
     for (int it = 0; it < opt.iterations && result.error.empty(); ++it) {
-        shared->completed.store(start);
+        for (int t = 0; t < opt.threads; ++t) {
+            shared->completed[t].store(start[t]);
+        }
 
         std::fflush(nullptr);
         pid_t pid = ::fork();
         if (pid == 0) {
             CrashLoopChild(prefix, header, opt, start, shared);
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(delay_us(rng)));
-        ::kill(pid, SIGKILL);
         int status = 0;
-        ::waitpid(pid, &status, 0);
+        bool reaped = false;   // true if the child already exited on its own
+        if (opt.ensure_progress && it % 2 == 1) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                bool progressed = false;
+                for (int t = 0; t < opt.threads; ++t) {
+                    progressed = progressed || shared->completed[t].load() > start[t];
+                }
+                if (progressed) {
+                    break;
+                }
+                if (::waitpid(pid, &status, WNOHANG) == pid) {
+                    reaped = true;   // keep its real exit status for the error message
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+        if (!reaped) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delay_us(rng)));
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+        }
         if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)) {
-            result.error = "iteration " + std::to_string(it) + ": child died some other way (status " +
-                           std::to_string(status) + ")";
+            std::string how = WIFSIGNALED(status) ? "killed by signal " + std::to_string(WTERMSIG(status))
+                            : WIFEXITED(status)   ? "exited with code " + std::to_string(WEXITSTATUS(status))
+                                                  : "status " + std::to_string(status);
+            result.error = "iteration " + std::to_string(it) + ": child died some other way (" + how +
+                           "); SIGABRT (6) usually means an uncaught exception, see stderr";
             break;
         }
         ++result.kills;
@@ -294,7 +355,10 @@ inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOp
             }
         }
 
-        std::uint64_t done = shared->completed.load();
+        std::uint64_t done[kMaxCrashThreads];
+        for (int t = 0; t < opt.threads; ++t) {
+            done[t] = shared->completed[t].load();
+        }
         CopyDatabaseFiles(prefix, verify);
         {
             Database db(verify);
@@ -319,20 +383,32 @@ inline CrashLoopResult RunCrashLoop(const std::string& prefix, const CrashLoopOp
                 result.error = "iteration " + std::to_string(it) + ": tree invalid: " + integrity;
                 break;
             }
-            auto actual = ReadAll(tree);
-            if (actual == ExpectedAfter(opt.seed, done)) {
-                start = done;
-            } else if (actual == ExpectedAfter(opt.seed, done + 1)) {
-                start = done + 1;
-                ++result.in_flight_committed;
-            } else {
-                result.error = "iteration " + std::to_string(it) + ": contents match neither " +
-                               std::to_string(done) + " nor " + std::to_string(done + 1) +
-                               " finished transactions";
+            auto all = ReadAll(tree);
+            // Each thread's keys are checked on their own: thread t may have had
+            // one unacknowledged committed transaction, independently of the others.
+            for (int t = 0; t < opt.threads && result.error.empty(); ++t) {
+                std::map<std::int64_t, std::int64_t> actual(all.lower_bound(KeyBase(t)),
+                                                             all.lower_bound(KeyBase(t + 1)));
+                std::uint64_t seed_t = ThreadSeed(opt.seed, t);
+                if (actual == ExpectedAfter(seed_t, done[t], KeyBase(t))) {
+                    start[t] = done[t];
+                } else if (actual == ExpectedAfter(seed_t, done[t] + 1, KeyBase(t))) {
+                    start[t] = done[t] + 1;
+                    ++result.in_flight_committed;
+                } else {
+                    result.error = "iteration " + std::to_string(it) + ", thread " + std::to_string(t) +
+                                   ": contents match neither " + std::to_string(done[t]) + " nor " +
+                                   std::to_string(done[t] + 1) + " finished transactions";
+                }
+            }
+            if (!result.error.empty()) {
                 break;
             }
         }
-        result.transactions = start;
+        result.transactions = 0;
+        for (int t = 0; t < opt.threads; ++t) {
+            result.transactions += start[t];
+        }
     }
 
     ::munmap(shared, sizeof(SharedProgress));

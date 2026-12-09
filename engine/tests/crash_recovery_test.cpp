@@ -27,6 +27,18 @@ namespace {
 
 using namespace crashtest;
 
+// Sanitizer builds run 5-15x slower, so a child needs longer than the normal
+// kill window just to open the database and start its threads. Without a
+// wider window the test would kill every child before any transaction
+// finished, and the "made progress" check below would (rightly) fail.
+int KillWindowUs() {
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+    return 25000 * 8;
+#else
+    return 25000;
+#endif
+}
+
 std::string Prefix(const char* name) {
     return std::string("crash_test_") + std::to_string(::getpid()) + "_" + name;
 }
@@ -42,6 +54,7 @@ void Report(const char* label, const CrashLoopResult& r) {
 
 TEST(CrashRecoveryTest, RandomKillsPreserveCommittedDataAndTreeInvariants) {
     CrashLoopOptions opt;
+    opt.max_delay_us = KillWindowUs();
     opt.iterations = 30;
     opt.seed = 2026;
     CrashLoopResult r = RunCrashLoop(Prefix("kill"), opt);
@@ -53,6 +66,7 @@ TEST(CrashRecoveryTest, RandomKillsPreserveCommittedDataAndTreeInvariants) {
 
 TEST(CrashRecoveryTest, RandomKillsWithSimulatedPowerLoss) {
     CrashLoopOptions opt;
+    opt.max_delay_us = KillWindowUs();
     opt.iterations = 30;
     opt.seed = 7;
     opt.power_loss = true;
@@ -61,6 +75,40 @@ TEST(CrashRecoveryTest, RandomKillsWithSimulatedPowerLoss) {
     EXPECT_EQ(r.kills, 30);
     EXPECT_GT(r.transactions, 0u);
     Report("crash test, power loss", r);
+}
+
+// Four workload threads share one tree (and its pages, splits and merges) but
+// not keys. A kill leaves several operations half-done at once. Physical undo
+// of each is only correct because an operation keeps every page it changed
+// write-latched until its OP_END is logged (ADR 0017), so no two unfinished
+// operations can have touched the same page.
+TEST(CrashRecoveryTest, RandomKillsWithFourConcurrentThreads) {
+    CrashLoopOptions opt;
+    opt.max_delay_us = KillWindowUs();
+    opt.iterations = 25;
+    opt.seed = 99;
+    opt.threads = 4;
+    opt.child_pool_frames = 64;   // 4 threads may each hold several pins at once
+    CrashLoopResult r = RunCrashLoop(Prefix("threads"), opt);
+    EXPECT_EQ(r.error, "");
+    EXPECT_EQ(r.kills, 25);
+    EXPECT_GT(r.transactions, 0u);
+    Report("crash test, 4 threads", r);
+}
+
+TEST(CrashRecoveryTest, RandomKillsWithFourThreadsAndPowerLoss) {
+    CrashLoopOptions opt;
+    opt.max_delay_us = KillWindowUs();
+    opt.iterations = 25;
+    opt.seed = 123;
+    opt.threads = 4;
+    opt.child_pool_frames = 64;
+    opt.power_loss = true;
+    CrashLoopResult r = RunCrashLoop(Prefix("threads_power"), opt);
+    EXPECT_EQ(r.error, "");
+    EXPECT_EQ(r.kills, 25);
+    EXPECT_GT(r.transactions, 0u);
+    Report("crash test, 4 threads, power loss", r);
 }
 
 }  // namespace

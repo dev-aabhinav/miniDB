@@ -84,6 +84,9 @@ if(MINIDB_BUILD_TESTS)
     include(GoogleTest)
 endif()
 
+# Threads (std::thread) for the engine's tests, tools and benchmarks.
+find_package(Threads REQUIRED)
+
 add_subdirectory(engine)
 
 if(MINIDB_BUILD_BENCH)

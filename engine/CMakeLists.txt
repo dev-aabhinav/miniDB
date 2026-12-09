@@ -32,12 +32,26 @@ if(MINIDB_BUILD_TESTS)
         tests/wal_test.cpp
         tests/recovery_test.cpp
         tests/crash_recovery_test.cpp
+        tests/concurrency_test.cpp
     )
+    # The concurrency tests start threads.
+    target_link_libraries(unit_tests PRIVATE Threads::Threads)
     target_link_libraries(unit_tests PRIVATE minidb_engine GTest::gtest_main)
 
     # Registers each TEST() as its own ctest entry, so a failure names the test.
     # Tests create temporary .db files, so run them in the build directory.
-    gtest_discover_tests(unit_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    #
+    # Under ThreadSanitizer, ignore lock-order reports about page latches only
+    # (frames are reused for different pages; see tests/tsan.supp for why).
+    # Data races and every other mutex are still checked, and any report
+    # fails the test (halt_on_error).
+    if(ENABLE_TSAN)
+        gtest_discover_tests(unit_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+            PROPERTIES ENVIRONMENT
+            "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp:halt_on_error=1:second_deadlock_stack=1")
+    else()
+        gtest_discover_tests(unit_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
 endif()
 
 if(MINIDB_BUILD_BENCH)
@@ -47,6 +61,6 @@ if(MINIDB_BUILD_BENCH)
 
     # Long-running randomized crash test (shares its workload with the unit test).
     add_executable(crash_test tools/crash_test.cpp)
-    target_link_libraries(crash_test PRIVATE minidb_engine)
+    target_link_libraries(crash_test PRIVATE minidb_engine Threads::Threads)
     target_include_directories(crash_test PRIVATE tests)
 endif()

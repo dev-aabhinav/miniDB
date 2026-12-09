@@ -1,0 +1,21 @@
+# ThreadSanitizer suppressions for miniDB.
+#
+# Only LOCK-ORDER (deadlock) reports involving page latches are suppressed.
+# Data races are never suppressed.
+#
+# Why: TSan identifies a latch by its memory address, i.e. by buffer-pool
+# FRAME. B+ tree code latches pages in TREE order (parent before child, and
+# siblings under a latched parent), but frames are reused for different pages
+# over time: a frame that held a parent can later hold a leaf. TSan then sees
+# "frame A before frame B" and later "frame B before frame A" and reports a
+# cycle, although at any moment the order follows the tree, which only
+# changes shape under those same latches. This is the classic argument for
+# latch crabbing being deadlock-free, which an address-based detector cannot
+# see. Lock order among all OTHER mutexes (buffer pool, log, transaction
+# manager, checkpoint latch, hash directory latch) is still checked.
+# Lock hierarchy (always acquired in this order, never the reverse):
+#   checkpoint latch -> hash directory latch -> page latches (tree order)
+#     -> buffer pool mutex -> log mutex
+deadlock:minidb::Page::RLatch
+deadlock:minidb::Page::WLatch
+deadlock:minidb::Page::TryRLatch

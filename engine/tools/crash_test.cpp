@@ -1,7 +1,7 @@
 // Long-running crash test: the same kill loop as the unit test
 // (engine/tests/crash_workload.h), with more iterations and a summary.
 //
-//   ./build/crash_test [iterations=200] [power_loss=0|1] [seed=1] [max_delay_us=25000]
+//   ./build/crash_test [iterations=200] [power_loss=0|1] [seed=1] [max_delay_us=25000] [threads=1]
 //
 // Exit status 0 = every recovery produced exactly the committed data and a
 // valid B+ tree.
@@ -24,11 +24,15 @@ int main(int argc, char** argv) {
     opt.power_loss = (argc > 2) && std::atoi(argv[2]) != 0;
     opt.seed = (argc > 3) ? std::strtoull(argv[3], nullptr, 10) : 1;
     opt.max_delay_us = (argc > 4) ? std::atoi(argv[4]) : 25000;
+    opt.threads = (argc > 5) ? std::atoi(argv[5]) : 1;
+    if (opt.threads > 1) {
+        opt.child_pool_frames = 16 * static_cast<std::size_t>(opt.threads);
+    }
 
-    std::printf("# crash_test: iterations=%d power_loss=%d seed=%llu max_delay_us=%d "
+    std::printf("# crash_test: iterations=%d power_loss=%d seed=%llu max_delay_us=%d threads=%d "
                 "(pool %zu frames, leaf/internal max %d/%d, checkpoint every %d txns)\n",
                 opt.iterations, opt.power_loss ? 1 : 0, static_cast<unsigned long long>(opt.seed),
-                opt.max_delay_us, opt.child_pool_frames, opt.leaf_max, opt.internal_max,
+                opt.max_delay_us, opt.threads, opt.child_pool_frames, opt.leaf_max, opt.internal_max,
                 opt.checkpoint_every);
 
     const std::string prefix = "crash_tool_" + std::to_string(::getpid());
