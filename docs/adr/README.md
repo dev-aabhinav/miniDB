@@ -16,7 +16,7 @@
 | [0012](0012-backend-hosting.md) | Backend hosting: Fly.io + volume | **Proposed** (price to confirm) |
 | [0013](0013-frontend-hosting-vercel.md) | Frontend hosting: Vercel | Accepted |
 | [0014](0014-ci-github-actions.md) | CI/CD: GitHub Actions | Accepted |
-| [0015](0015-process-supervision.md) | In-container supervisor for the crash demo | Accepted |
+| [0015](0015-process-supervision.md) | In-container supervisor for the crash demo | Superseded by 0033 |
 | [0016](0016-port-existing-engine-and-repo-layout.md) | Port engine as-is; monorepo layout | Accepted |
 | [0017](0017-wal-record-design.md) | Log records: byte-range redo, logical undo of finished operations | Accepted |
 | [0018](0018-page-lsn-in-every-page.md) | 8-byte page LSN at the start of every page | Accepted |
@@ -33,5 +33,8 @@
 | [0029](0029-cost-based-planner.md) | A small cost-based planner with table statistics | Accepted |
 | [0030](0030-volcano-executors-and-dml.md) | Volcano executors; DML finds rows first, then changes them under locks | Accepted |
 | [0031](0031-sql-sessions-and-transactions.md) | SQL sessions: autocommit, explicit transactions, errors roll back | Accepted |
+| [0032](0032-visitor-sessions-and-namespaces.md) | Visitors: shared read-only tables plus a private scratch namespace | Accepted |
+| [0033](0033-crash-lab-worker-process.md) | The crash lab kills a separate worker process, not the server | Accepted |
+| [0034](0034-api-conventions.md) | API conventions: SQL errors are results, batched events, small limits | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.

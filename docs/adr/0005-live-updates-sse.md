@@ -30,3 +30,8 @@ server (batching events into at most N messages per second) so the browser is no
 The live feed only goes from server to browser, so SSE is the simplest fit: it is plain HTTP, and the
 browser reconnects on its own, which matters when the crash demo kills the server. I throttle on the
 server side so a burst of page events becomes a few batched messages per second.
+
+## Outcome (M7)
+`GET /api/events` sends one batched `tick` message every 250 ms per viewer, holding the new events and
+all counters (ADR 0034). The crash demo no longer restarts the server (ADR 0033), so the stream stays
+connected during a crash run.

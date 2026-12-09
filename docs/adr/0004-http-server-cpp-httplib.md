@@ -32,3 +32,7 @@ chunked content providers.
 I embedded a header-only HTTP library in the engine process so handlers can read internal state such
 as tree nodes and buffer frames directly, without an IPC layer. Its thread-per-connection model would
 not scale to thousands of clients, but for a demo dashboard simplicity wins, and I cap concurrent streams.
+
+## Outcome (M7)
+Implemented in `server/` with cpp-httplib v0.18.3 (fetched and pinned by CMake). The server runs a pool
+of 48 threads and caps event streams at 32 (ADR 0034). The binary is `minidb_server`. Endpoints: [API.md](../API.md).

@@ -1,6 +1,6 @@
 # 0015: A small in-container supervisor for the crash demo
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR 0033](0033-crash-lab-worker-process.md) (M7)
 - **Date:** 2026-12-08
 - **Milestone:** M0 (implemented in M7/M10)
 
