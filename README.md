@@ -3,11 +3,12 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M3 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> **Status: M4 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
 > extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
 > crash recovery, and is now thread-safe: page latches, B+ tree latch crabbing (optimistic first), and
-> crash recovery verified with 4 threads running at once (2,000 random kills). Locking/isolation, tables, SQL, the API,
-> the dashboard and deployment are in progress.
+> crash recovery verified with 4 threads running at once (2,000 random kills). Transactions are isolated with
+> strict two-phase locking, deadlock detection and three isolation levels. Tables, SQL, the API, the
+> dashboard and deployment are in progress.
 > Live demo: not deployed yet.
 
 ## Features
@@ -19,9 +20,9 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | Disk-backed B+ tree (search, insert/split, delete/merge, range scans) | done |
 | Extendible hash index | done |
 | Write-ahead log, checkpoints, ARIES-style crash recovery (analysis, redo, undo, CLRs) | done |
-| Transactions: begin / commit (fsync) / abort (rollback) | done (no isolation until M4) |
+| Transactions: begin / commit (fsync) / abort (rollback) | done |
 | Thread-safe buffer pool, page latches, B+ tree latch crabbing (optimistic + pessimistic) | done (does not scale yet: see benchmarks) |
-| Transactions with strict 2PL and deadlock detection | planned (M4) |
+| Strict 2PL lock manager (IS/IX/S/X, FIFO, upgrades), deadlock detection, 3 isolation levels | done |
 | Slotted-page tables, catalog, secondary indexes | planned (M5) |
 | Mini SQL with `EXPLAIN` | planned (M6) |
 | HTTP API + live event stream | planned (M7) |
@@ -79,6 +80,7 @@ commands and machine specs are in [`bench/results/`](bench/results/).
 | Same, plus a simulated power loss (random cut of the unsynced log tail) | 1,000 / 1,000 passed |
 | Random `kill -9` with 4 threads writing concurrently (exact per-thread check) | 1,000 / 1,000 passed ([results](bench/results/crash_test_threads_2026-12-09.md)) |
 | Same with 4 threads + simulated power loss | 1,000 / 1,000 passed |
+| Bank transfers in locked transactions (4 threads) + random `kill -9`: total exact after every recovery | 300 / 300, and 300 / 300 with power loss ([results](bench/results/bank_crash_test_2026-12-09.md)) |
 | Recovery time in those runs (median / p99) | 1.15 ms / 3.20 ms (kill only) |
 | Recovery time, 8.0 MB of log after the checkpoint, nothing flushed, 1,000-op loser | 67.8 ms |
 | Recovery time, 71.0 MB of log after the checkpoint, same setup | 388.0 ms |

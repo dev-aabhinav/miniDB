@@ -1,6 +1,6 @@
 # miniDB architecture
 
-> **Version:** M3 (concurrency: latches, latch crabbing, thread-safe managers). Sections marked *planned* describe
+> **Version:** M4 (transactions: strict 2PL, lock manager, isolation levels). Sections marked *planned* describe
 > components that do not exist yet; each will be filled in by the milestone named next to it.
 
 ## 1. The picture in one paragraph
@@ -22,7 +22,7 @@ flowchart TD
     API["API server (cpp-httplib) - planned M7"] --> SQL
     SQL["SQL: lexer, parser, binder, planner, executors - planned M6"] --> CAT
     CAT["Catalog + table heap (slotted pages) - planned M5"] --> TXN
-    TXN["Transactions: begin/commit/abort BUILT (M2), locks planned M4"] --> IDX
+    TXN["Transactions: strict 2PL lock manager + TransactionalTree - BUILT"] --> IDX
     IDX["Indexes: B+ tree, extendible hash - BUILT"] --> BPM
     CAT --> BPM
     TXN --> WAL
@@ -59,6 +59,8 @@ enforceable in one place.
 | Database | `database.*` | Opens `<prefix>.db/.wal/.master`, runs recovery, takes sharp checkpoints (also after recovery and on close). |
 | Page latches | `page.h`, `page_guard.*` | `std::shared_mutex` per frame; guards in read, write or unlatched mode; `TryFetchPageRead` for scans. |
 | Concurrent B+ tree | `b_plus_tree.*` | Read crabbing; optimistic writes with pessimistic fallback; OP_END logged before latches are released. |
+| Lock manager | `lock_types.*`, `lock_manager.*` | IS/IX/S/X on trees and key values; FIFO queues with upgrades; waits-for graph deadlock detection (youngest victim). |
+| TransactionalTree | `transactional_tree.*` | Takes the locks each operation needs for the transaction's isolation level, then calls the B+ tree. |
 
 ## 4. Data flow: life of an index operation
 
@@ -243,6 +245,29 @@ sequenceDiagram
     D->>D: take a checkpoint, then accept new work
 ```
 
+### 4.7 Life of a transaction with locks
+
+```mermaid
+sequenceDiagram
+    participant App as caller
+    participant TT as TransactionalTree
+    participant LM as LockManager
+    participant T as BPlusTree
+    participant TM as TransactionManager
+    App->>TM: Begin(SERIALIZABLE)
+    App->>TT: Get(txn, 7)
+    TT->>LM: IS on tree, S on key 7 (wait if a writer holds X)
+    TT->>T: Find(7) (page latches only, briefly)
+    App->>TT: Put(txn, 7, v)
+    TT->>LM: IX on tree, upgrade key 7 to X (wait for other readers, or become a deadlock victim)
+    TT->>T: Remove + Insert, logged (PAGE_WRITE, OP_END)
+    App->>TM: Commit
+    TM->>TM: COMMIT record + fsync
+    TM->>LM: ReleaseAll (only now: strict 2PL)
+```
+Locks are always taken before any page latch, so no thread waits for a lock (which can take as long as
+another transaction) while holding a latch.
+
 ## 5. Threading model
 
 **Analogy.** Several librarians work at once. The desk clerk (buffer pool mutex) hands out boxes one
@@ -259,10 +284,14 @@ until they hold the next one (crabbing).
 | Buffer pool mutex | `mutex` | page table, free list, replacer, pin counts, dirty flags | each `FetchPage`/`UnpinPage` call, including disk I/O on a miss |
 | Log mutex | `mutex` | log buffer, LSN assignment, file writes and fsync | each append / flush / read |
 | Transaction manager mutex | `mutex` | table of running transactions, next id | each begin / commit / abort bookkeeping |
+| Lock manager mutex | `mutex` (+ one condition variable per lock queue) | lock queues, transactions' lock sets | each lock / unlock call; released while waiting |
+| Transaction locks (logical, M4) | lock manager | tree / key values for a transaction | until commit is durable or rollback finished |
 
 **Lock hierarchy** (always acquired in this order, never the reverse, so no cycle is possible):
-checkpoint latch -> hash directory latch -> page latches (tree order: parent before child) ->
-buffer pool mutex -> log mutex. Rules: pin, then latch; unlatch, then unpin; never wait for a page latch
+transaction locks (all taken before the operation starts) -> checkpoint latch -> hash directory latch ->
+page latches (tree order: parent before child) -> buffer pool mutex -> log mutex. The lock manager's own
+mutex is never held while calling anything else. Cycles among transaction locks themselves are
+possible (that is a deadlock) and are broken by the detector. Rules: pin, then latch; unlatch, then unpin; never wait for a page latch
 while holding the pool mutex.
 
 ### 5.2 B+ tree latch crabbing (ADR 0022)

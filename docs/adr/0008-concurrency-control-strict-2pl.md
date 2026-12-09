@@ -1,6 +1,6 @@
 # 0008: Strict two-phase locking with deadlock detection
 
-- **Status:** Accepted (deadlock handling to be confirmed in M4)
+- **Status:** Accepted; implemented in M4 with deadlock DETECTION (details: ADR 0024)
 - **Date:** 2026-12-08
 - **Milestone:** M0 (implemented in M4)
 
@@ -32,3 +32,12 @@ I used strict two-phase locking because it fits in-place updates with WAL undo a
 serializability with no extra storage. I detect deadlocks with a wait-for graph rather than timeouts
 so that only real cycles cause aborts. Real systems like Postgres use MVCC so readers do not block
 writers; that is my main "next step".
+
+## M4 outcome
+- Deadlock detection was kept over timeouts: a background thread every 20 ms (5 ms in tests) builds the
+  waits-for graph and aborts the youngest transaction in each cycle. Deterministic unit tests drive it
+  by hand (`RunDeadlockDetection`), including a 3-way cycle and the read-then-write upgrade deadlock.
+- Measured in tests: 4 threads doing read-modify-write increments on one key had 283 deadlock retries
+  for 200 increments in one run (none lost); the bank-transfer test had 161 deadlock aborts. That is the
+  price of 2PL on hot rows; MVCC readers would not take S locks at all.
+

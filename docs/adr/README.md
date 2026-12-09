@@ -9,7 +9,7 @@
 | [0005](0005-live-updates-sse.md) | Live updates: Server-Sent Events | Accepted |
 | [0006](0006-sql-parser-recursive-descent.md) | Hand-written recursive-descent SQL parser | Accepted |
 | [0007](0007-recovery-simplified-aries.md) | WAL + simplified ARIES recovery | Accepted (built in M2) |
-| [0008](0008-concurrency-control-strict-2pl.md) | Strict 2PL + deadlock detection | Accepted (detection confirmed in M4) |
+| [0008](0008-concurrency-control-strict-2pl.md) | Strict 2PL + deadlock detection | Accepted (built in M4) |
 | [0009](0009-frontend-react-typescript-vite.md) | Frontend: React + TypeScript + Vite | Accepted |
 | [0010](0010-tree-drawing-d3.md) | Tree drawing: d3-hierarchy + React SVG | Accepted |
 | [0011](0011-charts-recharts.md) | Charts: Recharts | Accepted |
@@ -25,5 +25,6 @@
 | [0021](0021-buffer-pool-mutex-and-page-latches.md) | One buffer pool mutex + a reader-writer latch per page | Accepted (measured bottleneck) |
 | [0022](0022-btree-latch-crabbing.md) | B+ tree latch crabbing, optimistic first | Accepted |
 | [0023](0023-hash-table-concurrency.md) | Hash table: directory latch + bucket latches | Accepted |
+| [0024](0024-lock-granularity-and-isolation-levels.md) | Lock granularity, protocol, isolation levels | Accepted |
 
 New ADR: copy [`0000-template.md`](0000-template.md) to the next number.
