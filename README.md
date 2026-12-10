@@ -3,24 +3,22 @@
 A small relational database built from scratch in C++17, with a live web dashboard that shows its
 internals: pages moving through the buffer pool, B+ tree splits, the write-ahead log, crash recovery.
 
-> **Status: M10 of 11.** The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
-> extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
-> crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
-> strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
-> slotted pages, a crash-safe catalog, and secondary indexes (unique or not) on any columns. Stress
-> testing in M5 found and fixed two rare recovery bugs in the multi-threaded crash scenario (details
-> in the benchmarks section). M6 added SQL: a hand-written parser, a cost-based planner (whose
-> choices are checked against measured timings), Volcano executors, joins, transactions and EXPLAIN
-> ANALYZE. M7 added an HTTP API: visitors get their own scratch tables next to shared read-only data,
-> a live stream of engine events (splits, evictions, log flushes, commits, deadlocks), views of the B+ tree,
-> buffer pool and log, and a crash lab that SIGKILLs a worker process mid-transaction and verifies the
-> recovery. M8 added the web dashboard: a query console, the B+ tree drawn live with an animated search,
-> the buffer pool and log, the crash lab, and a load test with latency percentiles. M9 stopped read-only
-> transactions from writing to the log (reads went from ~11,000 to ~70,000 per second, p99 from ~2 ms to
-> ~0.17 ms) and made the log shrink at checkpoints (1.59 GB after setup -> 76 bytes). M10 made it deployable: a
-> Docker image (amd64 and arm64), Caddy for HTTPS, an automatic build-test-deploy pipeline with rollback, for an
-> Oracle Cloud Always Free VM and Vercel ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
-> Live demo: not deployed yet (the cloud accounts are the owner's to create; every step is documented).
+> **Status: complete (11 milestones).** Engine, SQL, HTTP API, dashboard, performance work and deployment
+> pipeline are built and tested. Live demo: not deployed yet: the cloud accounts are the owner's to create, and every
+> step is in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+**Highlights**
+- **Crash-safe:** write-ahead log, ARIES-style recovery, and thousands of randomized `kill -9` and simulated power-loss
+  runs checked exactly after every recovery (including four threads and tables with indexes).
+- **Concurrent and isolated:** page latches with B+ tree latch crabbing, strict two-phase locking with deadlock detection,
+  three isolation levels.
+- **SQL with a cost-based planner** whose choices were checked against measured timings (and corrected once by them).
+- **Fast where it matters:** ~70,000 SQL point lookups per second with 4 threads, p99 under 0.2 ms; read-only
+  transactions never touch the log; the log truncates itself at quiet checkpoints.
+- **Watchable:** a dashboard shows the B+ tree splitting live, the buffer pool, the log, a real crash and recovery, and a
+  load test with latency percentiles.
+- **Honest numbers:** every figure comes from a saved run ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)); every design choice
+  is an ADR with the alternatives and the measured consequences.
 
 ## Features
 
@@ -43,6 +41,8 @@ internals: pages moving through the buffer pool, B+ tree splits, the write-ahead
 | Live event stream (Server-Sent Events), tree / buffer pool / log views, metrics | done |
 | Crash lab: SIGKILL a worker process mid-transaction, recover, verify | done |
 | Web dashboard: query console, live B+ tree with search animation, buffer pool & log, crash lab, load test ([web/](web/README.md)) | done |
+| Read-only transactions without log records or fsync; log truncation at quiet checkpoints; periodic checkpoints | done |
+| Deployment: Docker image (amd64 + arm64), Caddy (HTTPS), CI build / smoke test / deploy with rollback, backups ([deploy/](deploy/README.md)) | done (not yet run on the cloud VM) |
 
 ## Quick start (local)
 
@@ -115,7 +115,17 @@ flowchart TD
     BPM --> WAL["Write-ahead log"]
 ```
 
-Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Design decisions: [docs/adr/](docs/adr/).
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md) | The whole system on one page: goals, architecture, capacity, failure modes, scaling limits |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Every component, data flows, threading and lock order, on-disk formats |
+| [docs/adr/](docs/adr/) | 38 architecture decision records |
+| [docs/API.md](docs/API.md) | The HTTP API, with real captured responses |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Every measurement, how to reproduce it, and what is not measured |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running it on Oracle Cloud and Vercel, costs and risks |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Operating it: health, deploys, rollback, backups, incidents |
 
 ## Benchmarks
 
@@ -188,8 +198,34 @@ bench/    benchmark programs and saved results (bench/results/)
 server/   HTTP API server, visitors, crash-lab worker (M7)
 web/      React dashboard (M8): src/, unit tests, e2e/ end-to-end tests
 deploy/   Dockerfile, compose stack with Caddy, VM setup / deploy / backup scripts (M10)
-docs/     ARCHITECTURE.md, API.md, BENCHMARKS.md, DEPLOYMENT.md, RUNBOOK.md, ADRs, and (later) SYSTEM_DESIGN
+docs/     SYSTEM_DESIGN, ARCHITECTURE, API, BENCHMARKS, DEPLOYMENT, RUNBOOK, ADRs
 ```
+
+## Project history
+
+<details>
+<summary>What each milestone added</summary>
+
+> The storage engine (pages, buffer pool with LRU and LRU-2, disk-backed B+ tree,
+> extendible hashing) has a write-ahead log, transactions with commit/abort, checkpoints and ARIES-style
+> crash recovery, is thread-safe (page latches, B+ tree latch crabbing), and isolates transactions with
+> strict two-phase locking, deadlock detection and three isolation levels. M5 added tables: rows in
+> slotted pages, a crash-safe catalog, and secondary indexes (unique or not) on any columns. Stress
+> testing in M5 found and fixed two rare recovery bugs in the multi-threaded crash scenario (details
+> in the benchmarks section). M6 added SQL: a hand-written parser, a cost-based planner (whose
+> choices are checked against measured timings), Volcano executors, joins, transactions and EXPLAIN
+> ANALYZE. M7 added an HTTP API: visitors get their own scratch tables next to shared read-only data,
+> a live stream of engine events (splits, evictions, log flushes, commits, deadlocks), views of the B+ tree,
+> buffer pool and log, and a crash lab that SIGKILLs a worker process mid-transaction and verifies the
+> recovery. M8 added the web dashboard: a query console, the B+ tree drawn live with an animated search,
+> the buffer pool and log, the crash lab, and a load test with latency percentiles. M9 stopped read-only
+> transactions from writing to the log (reads went from ~11,000 to ~70,000 per second, p99 from ~2 ms to
+> ~0.17 ms) and made the log shrink at checkpoints (1.59 GB after setup -> 76 bytes). M10 made it deployable: a
+> Docker image (amd64 and arm64), Caddy for HTTPS, an automatic build-test-deploy pipeline with rollback, for an
+> Oracle Cloud Always Free VM and Vercel ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
+> M11: system design document, final documentation pass.
+
+</details>
 
 ## License
 

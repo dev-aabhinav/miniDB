@@ -1,7 +1,8 @@
 # miniDB architecture
 
-> **Version:** M10 (deployment: container, Caddy, CI deploys; see DEPLOYMENT.md). Sections marked *planned* describe
-> components that do not exist yet; each will be filled in by the milestone named next to it.
+> **Version:** M11 (complete). Every component described here exists and is tested; milestone tags such as "(M5)"
+> say when a part was added. The system-level view (requirements, limits, failure modes) is in
+> [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md).
 
 ## 1. The picture in one paragraph
 
@@ -18,23 +19,23 @@ must not tear the same page out of each other's hands (latches and locks). Visit
 
 ```mermaid
 flowchart TD
-    WEB["Web dashboard (React, TypeScript, Vite) - BUILT"] -->|HTTP JSON + SSE| API
-    API["API server (cpp-httplib): visitors, SSE, crash lab - BUILT"] --> SQL
-    API -.->|"fork + exec, SIGKILL"| LAB["Crash-lab worker process (own database) - BUILT"]
-    SQL["SQL: lexer, parser, binder, cost-based planner, executors, sessions - BUILT"] --> CAT
-    CAT["Catalog, table heap (slotted pages), TableManager, secondary indexes - BUILT"] --> TXN
-    TXN["Transactions: strict 2PL lock manager + TransactionalTree - BUILT"] --> IDX
-    IDX["Indexes: B+ tree, extendible hash - BUILT"] --> BPM
+    WEB["Web dashboard (React, TypeScript, Vite)"] -->|HTTP JSON + SSE| API
+    API["API server (cpp-httplib): visitors, SSE, crash lab"] --> SQL
+    API -.->|"fork + exec, SIGKILL"| LAB["Crash-lab worker process (own database)"]
+    SQL["SQL: lexer, parser, binder, cost-based planner, executors, sessions"] --> CAT
+    CAT["Catalog, table heap (slotted pages), TableManager, secondary indexes"] --> TXN
+    TXN["Transactions: strict 2PL lock manager + TransactionalTree"] --> IDX
+    IDX["Indexes: B+ tree, extendible hash"] --> BPM
     CAT --> BPM
     TXN --> WAL
-    BPM["Buffer pool manager + LRU / LRU-2 replacer - BUILT"] --> DM
+    BPM["Buffer pool manager + LRU / LRU-2 replacer"] --> DM
     BPM -->|"WAL rule: flush log before page"| WAL
-    WAL["Write-ahead log + ARIES recovery - BUILT"] --> LOGF[("log file + master record")]
-    DM["DiskManager (pread / pwrite / fsync) - BUILT"] --> DBF[("data file")]
+    WAL["Write-ahead log + ARIES recovery"] --> LOGF[("log file + master record")]
+    DM["DiskManager (pread / pwrite / fsync)"] --> DBF[("data file")]
 ```
 
 Each layer only calls the layer below it. Upper layers never touch the disk directly: every page
-goes through the buffer pool, which is what makes caching, the WAL rule and (later) latching
+goes through the buffer pool, which is what makes caching, the WAL rule and latching
 enforceable in one place.
 
 ## 3. Components built so far
@@ -45,7 +46,7 @@ enforceable in one place.
 | DiskManager | `disk_manager.{h,cpp}` | One data file; page *p* lives at byte offset *p* x 4096. `ReadPage`, `WritePage` (looping `pread`/`pwrite` to handle short I/O), `AllocatePage`, `Sync` (`fsync`). Counts reads and writes. |
 | Page | `page.h` | One in-memory frame: 4 KB buffer, page id, pin count, dirty flag. |
 | Replacer | `replacer.h`, `lru_replacer.*`, `lru_k_replacer.*` | Chooses a victim among *unpinned* frames. LRU is O(1) (list + hash map). LRU-K (K=2) evicts the frame whose 2nd-most-recent access is oldest; resists sequential flooding; O(log n) with ordered sets. |
-| BufferPoolManager | `buffer_pool_manager.*` | Fixed array of frames; page table (page id -> frame); free list; `FetchPage`, `NewPage`, `UnpinPage`, `FlushPage`, `DeletePage`; hit/miss counters. Not thread-safe yet (M3). |
+| BufferPoolManager | `buffer_pool_manager.*` | Fixed array of frames; page table (page id -> frame); free list; `FetchPage`, `NewPage`, `UnpinPage`, `FlushPage`, `DeletePage`; hit/miss counters. Thread-safe since M3 (one pool mutex, ADR 0021). |
 | PageGuard | `page_guard.h` | RAII wrapper: unpins the page automatically when it goes out of scope, so a forgotten `UnpinPage` cannot leak a pinned frame. |
 | B+ tree | `b_plus_tree_page.h`, `b_plus_tree.*` | Unique keys -> `int64`. Keys are fixed-size byte strings per tree (1..256 bytes) compared with memcmp (M5, ADR 0025); an `int64` API encodes keys big-endian with the sign bit flipped. Search, insert with splits, delete with borrow/merge, range iterator over the leaf chain. |
 | Extendible hash | `hash_table_page.h`, `extendible_hash_table.*` | Point lookups; directory doubles and buckets split as the table grows. |
@@ -55,7 +56,7 @@ enforceable in one place.
 | LogManager | `log_manager.*` | Append-only log file; LSN = byte offset. Buffered appends, `FlushUntil(lsn)` = write + fsync. Reads records back for rollback and recovery. |
 | PageGuard logging | `page_guard.*` | `BeginWrite(txn)` snapshots a page; on release the changed byte range becomes one `PAGE_WRITE` record and the page LSN is stamped. |
 | WAL rule | `buffer_pool_manager.cpp` (`WriteBack`) | Before any dirty page is written: `FlushUntil(page_lsn)`. |
-| Transactions | `transaction.h`, `transaction_manager.*` | Begin (BEGIN record), Commit (COMMIT record + fsync = the commit point), Abort (undo newest-first, then ABORT). No locks yet (M4). |
+| Transactions | `transaction.h`, `transaction_manager.*` | Begin (BEGIN record), Commit (COMMIT record + fsync = the commit point), Abort (undo newest-first, then ABORT). Locks since M4 (strict 2PL); since M9 BEGIN is written lazily and read-only transactions write nothing. |
 | Recovery | `recovery_manager.*` | Analysis (valid log end, losers), redo (repeat history with page LSNs), undo (all losers newest-first, CLRs). `UndoRecord` is shared with runtime rollback. |
 | Database | `database.*` | Opens `<prefix>.db/.wal/.master`, runs recovery, takes sharp checkpoints (also after recovery and on close). |
 | Page latches | `page.h`, `page_guard.*` | `std::shared_mutex` per frame; guards in read, write or unlatched mode; `TryFetchPageRead` for scans. |
